@@ -24,7 +24,7 @@
     if (!host) {
       host = document.createElement('div');
       host.id = 'snipe-web-overlays';
-      host.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:99999;display:flex;flex-direction:column;gap:10px;max-width:340px;font:12px ui-monospace,Consolas,monospace';
+      host.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:99999;display:flex;flex-direction:column;gap:10px;max-width:340px;font:600 14px "Bricolage Grotesque","Segoe UI",system-ui,sans-serif';
       document.body.appendChild(host);
     }
     return host;
@@ -35,7 +35,7 @@
     if (!el) {
       el = document.createElement('div');
       el.id = id;
-      el.style.cssText = 'background:#14141a;border:1px solid #f59e0b;color:#e5e7eb;padding:12px;box-shadow:0 6px 24px #000a';
+      el.style.cssText = 'background:#fff;border:1.5px solid #14202b;color:#14202b;border-radius:14px;padding:14px;box-shadow:0 14px 34px -14px rgba(20,32,43,.55)';
       host.appendChild(el);
     }
     return el;
@@ -43,7 +43,7 @@
   const closeBtn = (el) => {
     const b = document.createElement('button');
     b.textContent = '✕';
-    b.style.cssText = 'float:right;background:none;border:0;color:#9ca3af;cursor:pointer;font:inherit';
+    b.style.cssText = 'float:right;background:none;border:0;color:#44566a;cursor:pointer;font:inherit';
     b.onclick = () => el.remove();
     return b;
   };
@@ -51,17 +51,17 @@
     const el = card(`upi-${d.targetId}`);
     el.textContent = '';
     el.appendChild(closeBtn(el));
-    const h = document.createElement('div'); h.textContent = 'UPI PAYMENT · ' + (d.accountName || ''); h.style.cssText = 'color:#f59e0b;margin-bottom:8px;letter-spacing:1px';
-    const box = document.createElement('div'); box.style.cssText = 'background:#fff;padding:10px;text-align:center';
+    const h = document.createElement('div'); h.textContent = 'Pay with UPI: ' + (d.accountName || ''); h.style.cssText = 'font-weight:700;margin-bottom:8px';
+    const box = document.createElement('div'); box.style.cssText = 'background:#fff;border:1px solid #c9d4dc;border-radius:10px;padding:10px;text-align:center';
     const img = document.createElement('img'); img.alt = 'UPI QR'; img.style.cssText = 'width:100%;max-width:260px;image-rendering:pixelated';
     const qr = d.qrCode || '';
     img.src = qr.startsWith('data:') ? qr : `data:image/png;base64,${qr}`;
-    const sub = document.createElement('div'); sub.className = 'upi-sub'; sub.style.cssText = 'color:#555;margin-top:8px'; sub.textContent = d.pollingText || 'Scan to pay';
+    const sub = document.createElement('div'); sub.className = 'upi-sub'; sub.style.cssText = 'color:#44566a;margin-top:8px;font-weight:500'; sub.textContent = d.pollingText || 'Scan to pay';
     box.append(img, sub);
     el.append(h, box);
     if (d.upiIntent) {
-      const a = document.createElement('a'); a.href = d.upiIntent; a.textContent = 'OPEN UPI APP (on phone)';
-      a.style.cssText = 'display:block;margin-top:8px;color:#f59e0b;text-align:center';
+      const a = document.createElement('a'); a.href = d.upiIntent; a.textContent = 'Open UPI app (on a phone)';
+      a.style.cssText = 'display:block;margin-top:8px;color:#14202b;text-align:center;text-decoration:underline';
       el.appendChild(a);
     }
     el.dataset.box = '1';
@@ -72,23 +72,23 @@
     const sub = el.querySelector('.upi-sub');
     const box = sub?.parentElement;
     if (p.kind === 'success') {
-      if (box) { box.style.background = '#052e1a'; box.querySelector('img').style.display = 'none'; }
-      if (sub) { sub.style.color = '#43d17a'; sub.textContent = p.orderRef ? `Paid · Order ${p.orderRef}` : 'Paid · order confirmed'; }
+      if (box) { box.style.background = '#dcf2e8'; box.querySelector('img').style.display = 'none'; }
+      if (sub) { sub.style.color = '#09663f'; sub.textContent = p.orderRef ? `Paid · Order ${p.orderRef}` : 'Paid · order confirmed'; }
       setTimeout(() => el.remove(), 15000);
     } else if (p.kind === 'failed') {
-      if (box) box.style.background = '#2a0a0a';
-      if (sub) { sub.style.color = '#ff6b6b'; sub.textContent = `Failed · ${p.reason || 'payment did not complete'}`; }
+      if (box) box.style.background = '#fbe4e1';
+      if (sub) { sub.style.color = '#8e2a1f'; sub.textContent = `Failed · ${p.reason || 'payment did not complete'}`; }
     }
   }
   function showPay(d) {
     const el = card(`pay-${d.id}`);
     el.textContent = '';
     el.appendChild(closeBtn(el));
-    const h = document.createElement('div'); h.textContent = 'PAYMENT READY'; h.style.cssText = 'color:#f59e0b;margin-bottom:6px;letter-spacing:1px';
+    const h = document.createElement('div'); h.textContent = 'Payment is ready'; h.style.cssText = 'font-weight:700;margin-bottom:6px';
     const t = document.createElement('div'); t.textContent = d.label || ''; t.style.marginBottom = '8px';
-    const a = document.createElement('a'); a.href = d.url; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'OPEN PAYMENT PAGE →';
-    a.style.cssText = 'display:block;background:#f59e0b;color:#0a0a0b;text-align:center;padding:9px;text-decoration:none';
-    const n = document.createElement('div'); n.textContent = 'If Flipkart asks you to sign in, log in with the same account in this browser.'; n.style.cssText = 'color:#9ca3af;margin-top:6px;font-size:11px';
+    const a = document.createElement('a'); a.href = d.url; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'Open payment page';
+    a.style.cssText = 'display:block;background:#0b7a53;color:#fff;text-align:center;padding:11px;border-radius:10px;text-decoration:none';
+    const n = document.createElement('div'); n.textContent = 'If Flipkart asks you to sign in, use the same account in this browser.'; n.style.cssText = 'color:#44566a;margin-top:8px;font-size:13px;font-weight:500';
     el.append(h, t, a, n);
     try { window.open(d.url, '_blank', 'noopener'); } catch {}
   }
@@ -119,6 +119,8 @@
     });
   }
 
+  document.documentElement.dataset.web = '1';
+
   window.snipe = {
     getState: () => invoke('state:get'),
     saveState: (state) => invoke('state:save', state),
@@ -142,8 +144,9 @@
       setTimeout(() => URL.revokeObjectURL(a.href), 5000);
       return { ok: true, path: 'your Downloads folder (snipe-backup.json)' };
     },
+    trackingStatus: () => invoke('tracking:status'),
     openSession: async () => {
-      if (typeof toast === 'function') toast('Not needed in web mode — use ACCOUNTS → LOGIN VIA OTP or PASTE COOKIES', 'err');
+      if (typeof toast === 'function') toast('Not needed here. Use "Log in with OTP" in the Accounts step.', 'err');
       return true;
     },
     launch: (payload) => invoke('targets:launch', payload),

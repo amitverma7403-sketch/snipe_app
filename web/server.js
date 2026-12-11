@@ -384,7 +384,7 @@ function registerPay(label, action) {
   pendingPays.set(id, { action, label, at: Date.now() });
   setTimeout(() => pendingPays.delete(id), 30 * 60_000).unref();
   broadcast('pay', { id, label, url: `/pay/${id}` });
-  emit({ kind: 'hit', text: `Payment page ready · ${label} · tap OPEN PAYMENT PAGE` });
+  emit({ kind: 'hit', text: `Payment page is ready for ${label}. Press "Open payment page".` });
   return id;
 }
 function renderPayRedirect(action) {
@@ -471,7 +471,7 @@ async function runParallelCheckout(targets, config) {
       const label = `${job.target.name} · ${job.account.name}`;
       await delay(40 + Math.floor(Math.random() * 81));
       updateLane(job.jobId, { phase: 'running', detail: `lane ${lane} · DC=${job.startDc}` });
-      emit({ kind: 'action', text: `Checkout flow started · ${label}` });
+      emit({ kind: 'action', text: `Buying: ${label}` });
       try {
         const result = await runCheckout(job.target, checkoutConfig(config), job.account, { startDc: job.startDc });
         const payTarget = { ...job.target, id: `${job.target.productId}:${job.account.id}`, name: label };
@@ -483,7 +483,7 @@ async function runParallelCheckout(targets, config) {
           paymentReadyProducts.add(job.target.productId);
           const p = result.upiPending;
           broadcast('upi', { targetId: payTarget.id, accountName: label, qrCode: p.qr_code || '', upiIntent: p.upi_intent || '', pollingText: p.polling_text || 'Scan to pay', expiry: p.expiry_time || '' });
-          emit({ kind: 'action', text: `UPI QR ready for ${label} · scan it on screen` });
+          emit({ kind: 'action', text: `UPI QR code ready for ${label}. Scan it on this screen.` });
           updateLane(job.jobId, { phase: 'upi', detail: 'QR delivered' });
           pollUpiCompletion(payTarget, p, job.account)
             .then(() => updateLane(job.jobId, { phase: 'done', detail: 'UPI finished' }))
@@ -497,12 +497,12 @@ async function runParallelCheckout(targets, config) {
           updateLane(job.jobId, { phase: 'done', detail: result.orderRef || 'placed' });
           recordOrder({ orderRef: result.orderRef, target: job.target, accountName: job.account.name, grandTotal: result.grandTotal });
         } else if (!result?.openTab && !result?.upiPending) {
-          emit({ kind: 'hit', text: `Checkout ready: ${label}` });
+          emit({ kind: 'hit', text: `Ready to pay: ${label}` });
           updateLane(job.jobId, { phase: 'done', detail: 'ready' });
         }
       } catch (error) {
         const reason = error?.message || String(error);
-        emit({ kind: 'err', text: `Failed: ${label} · ${reason}` });
+        emit({ kind: 'err', text: `Could not buy: ${label} · ${reason}` });
         telegramAlert(`Checkout failed\n${label}\n${reason}`, 'failed');
         updateLane(job.jobId, { phase: 'error', detail: reason });
       } finally {
@@ -516,14 +516,14 @@ async function runParallelCheckout(targets, config) {
     }
   };
   await Promise.all(Array.from({ length: limit }, (_, i) => worker(i + 1)));
-  emit({ kind: 'ok', text: `Parallel checkout run complete · ${unique.length} job${unique.length === 1 ? '' : 's'}` });
+  emit({ kind: 'ok', text: `Finished ${unique.length} buying job${unique.length === 1 ? '' : 's'}.` });
 }
 
 async function runTrackingLoop(targets, config, runId) {
   const init = { ...config, ...readState().settings };
   const pincode = String(init.pincode || '').trim();
-  if (!/^\d{6}$/.test(pincode)) { emit({ kind: 'err', text: 'Tracking paused · enter a valid 6-digit delivery pincode' }); return; }
-  emit({ kind: 'action', text: `API tracking active · ${targets.length} target${targets.length === 1 ? '' : 's'} · every ${init.pollInterval || 3}s · ${pincode}` });
+  if (!/^\d{6}$/.test(pincode)) { emit({ kind: 'err', text: 'Paused. Enter a valid 6-digit delivery pincode.' }); return; }
+  emit({ kind: 'action', text: `Checking Flipkart every ${init.pollInterval || 3}s for ${targets.length} product${targets.length === 1 ? '' : 's'} (pincode ${pincode}).` });
   let emptyPolls = 0;
   while (trackingActive && trackingRunId === runId) {
     try {
@@ -531,16 +531,16 @@ async function runTrackingLoop(targets, config, runId) {
       const liveTargets = live.targets || [];
       const liveConfig = { ...config, ...live.settings };
       const key = (items) => items.map((i) => i.productId || i.id).join('|');
-      if (key(liveTargets) !== key(targets)) { targets = liveTargets; emit({ kind: 'info', text: `Watchlist updated · ${targets.length} target${targets.length === 1 ? '' : 's'}` }); }
+      if (key(liveTargets) !== key(targets)) { targets = liveTargets; emit({ kind: 'info', text: `Product list updated: ${targets.length}` }); }
       const livePin = String(liveConfig.pincode || '').trim();
-      if (!/^\d{6}$/.test(livePin)) { emit({ kind: 'warn', text: 'API poll skipped · enter a valid 6-digit delivery pincode' }); await delay(1000); continue; }
+      if (!/^\d{6}$/.test(livePin)) { emit({ kind: 'warn', text: 'Waiting. Enter a valid 6-digit delivery pincode.' }); await delay(1000); continue; }
       const available = await pollServiceability(targets, livePin);
       const now = Date.now();
       const hits = available.filter((t) => !checkoutInFlight.has(t.productId) && !paymentReadyProducts.has(t.productId) && (checkoutCooldown.get(t.productId) || 0) <= now);
       if (hits.length) {
         emptyPolls = 0;
         hits.forEach((t) => checkoutInFlight.add(t.productId));
-        emit({ kind: 'hit', text: `${hits.length} target${hits.length === 1 ? '' : 's'} available · starting checkout` });
+        emit({ kind: 'hit', text: `Stock found for ${hits.length} product${hits.length === 1 ? '' : 's'}. Buying now.` });
         runParallelCheckout(hits, liveConfig)
           .catch((e) => emit({ kind: 'err', text: `Checkout engine stopped · ${e.message}` }))
           .finally(() => hits.forEach((t) => {
@@ -548,13 +548,13 @@ async function runTrackingLoop(targets, config, runId) {
             if (!paymentReadyProducts.has(t.productId)) checkoutCooldown.set(t.productId, Date.now() + CHECKOUT_COOLDOWN_MS);
           }));
       } else if (++emptyPolls % 10 === 0) {
-        emit({ kind: 'info', text: `API poll healthy · no available/serviceable target yet · ${targets.length} watched` });
+        emit({ kind: 'info', text: `Still watching ${targets.length} product${targets.length === 1 ? '' : 's'}. Not in stock yet.` });
       }
-    } catch (error) { emit({ kind: 'warn', text: `API poll failed · ${error.message}` }); }
+    } catch (error) { emit({ kind: 'warn', text: `Could not reach Flipkart: ${error.message}` }); }
     const interval = Number(readState().settings?.pollInterval || config.pollInterval || 3);
     await delay(Math.max(1000, interval * 1000));
   }
-  emit({ kind: 'info', text: 'API tracking stopped' });
+  emit({ kind: 'info', text: 'Stopped.' });
 }
 
 // ─── IMAP ──────────────────────────────────────────────────────────────────
@@ -652,11 +652,12 @@ const handlers = {
     } catch (e) { return { ok: false, error: e.message }; }
   },
   'session:open': () => true,
+  'tracking:status': () => ({ active: trackingActive }),
   'targets:launch': (payload) => {
     const { targets, config } = payload;
     trackingActive = true; trackingRunId += 1;
     const runId = trackingRunId;
-    emit({ kind: 'ok', text: `API tracking started for ${targets.length} target${targets.length === 1 ? '' : 's'} across parallel lanes` });
+    emit({ kind: 'ok', text: `Started. Watching ${targets.length} product${targets.length === 1 ? '' : 's'}.` });
     runTrackingLoop(targets, config, runId).catch((e) => emit({ kind: 'err', text: `API tracking stopped · ${e.message}` }));
     return true;
   },
@@ -664,7 +665,7 @@ const handlers = {
     trackingActive = false; trackingRunId += 1;
     paymentReadyProducts.clear(); checkoutInFlight.clear(); checkoutCooldown.clear(); pendingPays.clear();
     laneStates.clear(); broadcastLanes();
-    emit({ kind: 'warn', text: 'All target and payment lanes stopped' });
+    emit({ kind: 'warn', text: 'Stopped. All buying jobs cleared.' });
     return true;
   },
   'lanes:stop': (jobId) => {
@@ -782,8 +783,8 @@ function renderIndex() {
   html = html.replace("connect-src 'none'", "connect-src 'self'");
   html = html.replace('<script src="renderer.js"></script>', '<script src="/web/shim.js"></script><script src="/renderer.js"></script>');
   html = html.replace('<link rel="stylesheet" href="styles.css">', '<link rel="stylesheet" href="/styles.css">');
-  html = html.replace('Standalone desktop shell · session data encrypted via safeStorage', 'Snipe Web · runs on your server');
-  return html;
+  html = html.replace('<html lang="en">', '<html lang="en" data-web="1">');
+    return html;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -817,6 +818,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/' || p === '/index.html') return send(res, 200, renderIndex(), 'text/html; charset=utf-8');
+    if (/^\/fonts\/[A-Za-z0-9._-]+\.(woff2|txt)$/.test(p)) {
+      const file = path.join(ROOT, 'fonts', path.basename(p));
+      if (!fs.existsSync(file)) return send(res, 404, 'Not found');
+      return send(res, 200, fs.readFileSync(file), p.endsWith('.woff2') ? 'font/woff2' : 'text/plain; charset=utf-8', { 'Cache-Control': 'public, max-age=604800' });
+    }
     if (STATIC[p]) {
       const [file, type] = STATIC[p];
       return send(res, 200, fs.readFileSync(path.join(ROOT, file)), type);

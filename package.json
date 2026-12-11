@@ -29,6 +29,7 @@
       "upi.html",
       "README.md",
       "engine/**/*",
+      "fonts/**/*",
       "icon.ico",
       "icon.png",
       "node_modules/**/*"

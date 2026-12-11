@@ -978,7 +978,7 @@ async function runParallelCheckout(targets, config) {
       updateLane(job.jobId, { phase: 'running', detail: `lane ${lane} · DC=${job.startDc}` });
       emit({ kind: 'action', text: `Lane ${lane} starting ${label} · DC=${job.startDc} · jitter=${laneJitterMs}ms` });
       try {
-        emit({ kind: 'action', text: `Checkout flow started · ${label}` });
+        emit({ kind: 'action', text: `Buying: ${label}` });
         const result = await runCheckout(job.target, checkoutConfig(config), job.account, { startDc: job.startDc });
         if (result?.openTab?.target) {
           // Key on productId (stable) so the persist:snipe-payment-* partition
@@ -1014,12 +1014,12 @@ async function runParallelCheckout(targets, config) {
           recordOrder({ orderRef: result.orderRef, target: job.target, accountName: job.account?.name, grandTotal: result.grandTotal });
         }
         else if (!result?.openTab && !result?.upiPending) {
-          emit({ kind: 'hit', text: `Checkout ready: ${label}` });
+          emit({ kind: 'hit', text: `Ready to pay: ${label}` });
           updateLane(job.jobId, { phase: 'done', detail: 'ready' });
         }
       } catch (error) {
         const reason = error?.message || String(error);
-        emit({ kind: 'err', text: `Failed: ${label} · ${reason}` });
+        emit({ kind: 'err', text: `Could not buy: ${label} · ${reason}` });
         telegramAlert(`Checkout failed\n${label}\n${reason}`, 'failed');
         updateLane(job.jobId, { phase: 'error', detail: reason });
       } finally {
@@ -1039,7 +1039,7 @@ async function runParallelCheckout(targets, config) {
     }
   };
   await Promise.all(Array.from({ length: limit }, (_, index) => worker(index + 1)));
-  emit({ kind: 'ok', text: `Parallel checkout run complete · ${jobs.length} job${jobs.length === 1 ? '' : 's'}` });
+  emit({ kind: 'ok', text: `Finished ${jobs.length} buying job${jobs.length === 1 ? '' : 's'}.` });
 }
 
 async function runTrackingLoop(targets, config, runId) {
@@ -1047,10 +1047,10 @@ async function runTrackingLoop(targets, config, runId) {
   const initialConfig = { ...config, ...initialState.settings };
   const pincode = String(initialConfig.pincode || '').trim();
   if (!/^\d{6}$/.test(pincode)) {
-    emit({ kind: 'err', text: 'Tracking paused · enter a valid 6-digit delivery pincode' });
+    emit({ kind: 'err', text: 'Paused. Enter a valid 6-digit delivery pincode.' });
     return;
   }
-  emit({ kind: 'action', text: `API tracking active · ${targets.length} target${targets.length === 1 ? '' : 's'} · every ${initialConfig.pollInterval || 3}s · ${pincode}` });
+  emit({ kind: 'action', text: `Checking Flipkart every ${initialConfig.pollInterval || 3}s for ${targets.length} product${targets.length === 1 ? '' : 's'} (pincode ${pincode}).` });
   let emptyPolls = 0;
   while (trackingActive && trackingRunId === runId) {
     try {
@@ -1062,11 +1062,11 @@ async function runTrackingLoop(targets, config, runId) {
       const targetKey = (items) => items.map((item) => item.productId || item.id).join('|');
       if (targetKey(liveTargets) !== targetKey(targets)) {
         targets = liveTargets;
-        emit({ kind: 'info', text: `Watchlist updated · ${targets.length} target${targets.length === 1 ? '' : 's'}` });
+        emit({ kind: 'info', text: `Product list updated: ${targets.length}` });
       }
       const livePincode = String(liveConfig.pincode || '').trim();
       if (!/^\d{6}$/.test(livePincode)) {
-        emit({ kind: 'warn', text: 'API poll skipped · enter a valid 6-digit delivery pincode' });
+        emit({ kind: 'warn', text: 'Waiting. Enter a valid 6-digit delivery pincode.' });
         await delay(1000);
         continue;
       }
@@ -1078,7 +1078,7 @@ async function runTrackingLoop(targets, config, runId) {
       if (hits.length) {
         emptyPolls = 0;
         hits.forEach((target) => checkoutInFlight.add(target.productId));
-        emit({ kind: 'hit', text: `${hits.length} target${hits.length === 1 ? '' : 's'} available · starting checkout` });
+        emit({ kind: 'hit', text: `Stock found for ${hits.length} product${hits.length === 1 ? '' : 's'}. Buying now.` });
         runParallelCheckout(hits, liveConfig)
           .catch((error) => emit({ kind: 'err', text: `Checkout engine stopped · ${error.message}` }))
           .finally(() => hits.forEach((target) => {
@@ -1088,15 +1088,15 @@ async function runTrackingLoop(targets, config, runId) {
             if (!paymentReadyProducts.has(target.productId)) checkoutCooldown.set(target.productId, Date.now() + CHECKOUT_COOLDOWN_MS);
           }));
       } else if (++emptyPolls % 10 === 0) {
-        emit({ kind: 'info', text: `API poll healthy · no available/serviceable target yet · ${targets.length} watched` });
+        emit({ kind: 'info', text: `Still watching ${targets.length} product${targets.length === 1 ? '' : 's'}. Not in stock yet.` });
       }
     } catch (error) {
-      emit({ kind: 'warn', text: `API poll failed · ${error.message}` });
+      emit({ kind: 'warn', text: `Could not reach Flipkart: ${error.message}` });
     }
     const currentInterval = Number(readState().settings?.pollInterval || config.pollInterval || 3);
     await delay(Math.max(1000, currentInterval * 1000));
   }
-  emit({ kind: 'info', text: 'API tracking stopped' });
+  emit({ kind: 'info', text: 'Stopped.' });
 }
 
 ipcMain.handle('state:get', () => readState());
@@ -1242,6 +1242,7 @@ ipcMain.handle('data:export-desktop', async () => {
   try { fs.writeFileSync(picked.filePath, JSON.stringify(readState(), null, 2)); return { ok: true, path: picked.filePath }; }
   catch (error) { return { ok: false, error: error.message }; }
 });
+ipcMain.handle('tracking:status', () => ({ active: trackingActive }));
 ipcMain.handle('session:open', () => {
   if (sessionWindow && !sessionWindow.isDestroyed()) { sessionWindow.focus(); return true; }
   sessionWindow = new BrowserWindow({ width: 1200, height: 800, title: 'Flipkart session', webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } });
@@ -1272,7 +1273,7 @@ ipcMain.handle('targets:launch', async (_, payload) => {
   trackingActive = true;
   trackingRunId += 1;
   const runId = trackingRunId;
-  emit({ kind: 'ok', text: `API tracking started for ${targets.length} target${targets.length === 1 ? '' : 's'} across parallel lanes` });
+  emit({ kind: 'ok', text: `Started. Watching ${targets.length} product${targets.length === 1 ? '' : 's'}.` });
   runTrackingLoop(targets, config, runId).catch((error) => emit({ kind: 'err', text: `API tracking stopped · ${error.message}` }));
   return true;
 });
@@ -1289,7 +1290,7 @@ ipcMain.handle('targets:close', () => {
   checkoutInFlight.clear();
   checkoutCooldown.clear();
   clearLanes();
-  emit({ kind: 'warn', text: 'All target and payment lanes stopped' });
+  emit({ kind: 'warn', text: 'Stopped. All buying jobs cleared.' });
   return true;
 });
 ipcMain.handle('address:push-all', async (_, addressData) => {

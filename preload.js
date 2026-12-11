@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('snipe', {
   importExtensionData: () => ipcRenderer.invoke('data:import-extension'),
   exportDesktopData: () => ipcRenderer.invoke('data:export-desktop'),
   openSession: () => ipcRenderer.invoke('session:open'),
+  trackingStatus: () => ipcRenderer.invoke('tracking:status'),
   launch: (payload) => ipcRenderer.invoke('targets:launch', payload),
   stop: () => ipcRenderer.invoke('targets:close'),
   onEvent: (callback) => {
