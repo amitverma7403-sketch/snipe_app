@@ -59,6 +59,7 @@ npm run web                             # or: pm2 start web/server.js --name sni
 - Everyone gets their **own workspace** (own accounts, products, cards, settings, activity and runs). Data lives in `~/.snipe-web/users/<id>/`; the admin's own data stays in `~/.snipe-web/`.
 - **Admin powers** (`/admin`): open any person's workspace and do anything there (start, stop, edit), see a report of each person's accounts, products, orders and latest activity, stop their run, reset their password, **ban** them or delete them.
 - **Ban** stops their engine and every running job and signs them out. If they try to sign in they see "Your account has been banned. Please connect to the admin." Unban lets them back in.
+- **One device at a time** for team members: signing in on a new device signs them out of the old one, with a message saying why. The admin is exempt and can be signed in on many devices.
 - **5 wrong passwords block that IP for 10 minutes.** The admin can unblock it from `/admin`.
 - **Proxy** (admin only, `/admin`): one proxy for everybody, `http://user:pass@host:port`. "Test" shows the IP Flipkart will see.
 - Set `SNIPE_SECRET` so saved cards and cookies survive restarts (people other than the admin get a key made automatically).

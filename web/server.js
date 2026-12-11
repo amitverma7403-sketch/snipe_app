@@ -129,6 +129,7 @@ const attempts = new Map();   // ip -> {fails, blockedUntil}
 setInterval(() => {
   const now = Date.now();
   for (const [t, s] of sessions) if (s.exp < now) sessions.delete(t);
+  for (const [t, e] of replaced) if (e < now) replaced.delete(t);
   for (const [ip, a] of attempts) if (a.blockedUntil < now && !a.fails) attempts.delete(ip);
 }, 60_000).unref();
 function blockedMinutes(ip) { const a = attempts.get(ip); return a && a.blockedUntil > Date.now() ? Math.ceil((a.blockedUntil - Date.now()) / 60000) : 0; }
@@ -150,6 +151,8 @@ function sessionOf(req) {
   if (!user) { sessions.delete(tok); return null; }
   return { token: tok, user, session: s };
 }
+const replaced = new Map();   // token -> expiry; sessions ended because the same person signed in elsewhere
+function endOtherSessions(userId) { for (const [t, s] of sessions) if (s.userId === userId) { sessions.delete(t); replaced.set(t, Date.now() + 24 * 3600 * 1000); } }
 function dropSessionsOf(userId) { for (const [t, s] of sessions) if (s.userId === userId) sessions.delete(t); }
 
 // ─── one engine per person ───────────────────────────────────────────────
@@ -265,6 +268,7 @@ input:focus,button:focus-visible,a:focus-visible{outline:3px solid #f5c518;outli
 button{padding:10px 16px;border-radius:10px;border:1.5px solid #c9d4dc;background:#fff;color:#14202b;font-weight:600;cursor:pointer}button:hover{border-color:#9fb0bd}
 button.dark{background:#14202b;border-color:#14202b;color:#fff}button.dark:hover{background:#22364a}button.red{color:#c0392b;border-color:#e3b3ad}
 .err{color:#8e2a1f;background:#fbe4e1;border-radius:10px;padding:10px 12px;margin:0 0 14px;font-size:14px}.ok{color:#09663f;background:#dcf2e8;border-radius:10px;padding:10px 12px;margin:0 0 14px;font-size:14px}`;
+const REPLACED_MSG = 'You were signed out because this account signed in on another device.';
 const BANNED_MSG = 'Warning: your account has been banned. Please connect to the admin.';
 const LOGIN_HTML = (err) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Grabix · Sign in</title><style>${BASE_CSS}
 body{min-height:100vh;display:grid;place-items:center}form{background:#fff;border:1px solid #c9d4dc;border-radius:18px;padding:32px;width:min(360px,calc(100% - 32px));box-shadow:0 24px 48px -30px rgba(20,32,43,.55)}
@@ -328,7 +332,7 @@ const server = http.createServer(async (req, res) => {
 
     if (p === '/login') {
       const ip = clientIp(req);
-      const notice = parseCookies(req).grabix_notice === 'banned';
+      const noticeCookie = parseCookies(req).grabix_notice; const notice = noticeCookie === 'banned';
       if (req.method === 'POST') {
         if (!sameOrigin(req)) return send(res, 403, LOGIN_HTML('Request blocked.'));
         const mins = blockedMinutes(ip);
@@ -337,6 +341,7 @@ const server = http.createServer(async (req, res) => {
         const found = pw ? checkPassword(pw) : null;
         if (found?.user) {
           attempts.delete(ip);
+          if (found.user.id !== 'admin') endOtherSessions(found.user.id);   // one device at a time; the admin can use many
           const token = crypto.randomBytes(32).toString('base64url');
           sessions.set(token, { userId: found.user.id, exp: Date.now() + SESSION_TTL });
           if (found.user.id !== 'admin') { const u = users.find((x) => x.id === found.user.id); u.lastLogin = Date.now(); saveUsers(); }
@@ -352,7 +357,7 @@ const server = http.createServer(async (req, res) => {
       const cur = sessionOf(req);
       if (cur && !cur.banned) return redirect(res, '/');
       const mins = blockedMinutes(ip);
-      const msg = mins ? `This device is blocked for ${mins} more minute${mins === 1 ? '' : 's'}.` : (notice || cur?.banned) ? BANNED_MSG : '';
+      const msg = mins ? `This device is blocked for ${mins} more minute${mins === 1 ? '' : 's'}.` : (notice || cur?.banned) ? BANNED_MSG : noticeCookie === 'replaced' ? REPLACED_MSG : '';
       return send(res, mins ? 429 : 200, LOGIN_HTML(msg), 'text/html; charset=utf-8', { 'Set-Cookie': 'grabix_notice=; Max-Age=0; Path=/' });
     }
     if (p === '/logout') { const s = sessionOf(req); if (s?.token) sessions.delete(s.token); return redirect(res, '/login', { 'Set-Cookie': 'grabix_sess=; Max-Age=0; Path=/' }); }
@@ -364,7 +369,11 @@ const server = http.createServer(async (req, res) => {
       return redirect(res, '/login', { 'Set-Cookie': clear });
     }
     if (!me) {
-      if (p.startsWith('/api/') || p.startsWith('/pay/')) return send(res, 401, JSON.stringify({ ok: false, error: 'Not signed in' }), 'application/json');
+      const oldTok = parseCookies(req).grabix_sess;
+      const wasReplaced = oldTok && replaced.has(oldTok);
+      const hdr = wasReplaced ? { 'Set-Cookie': ['grabix_sess=; Max-Age=0; Path=/', 'grabix_notice=replaced; Max-Age=300; Path=/; SameSite=Strict'] } : {};
+      if (p.startsWith('/api/') || p.startsWith('/pay/')) return send(res, 401, JSON.stringify({ ok: false, replaced: !!wasReplaced, error: wasReplaced ? REPLACED_MSG : 'Not signed in' }), 'application/json', hdr);
+      if (wasReplaced) return redirect(res, '/login', hdr);
       return redirect(res, '/login');
     }
 
