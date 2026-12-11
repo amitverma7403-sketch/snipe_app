@@ -10,7 +10,8 @@
     "dev": "electron .",
     "pack": "electron-builder --dir",
     "dist": "electron-builder",
-    "start:vps": "xvfb-run -a electron . --no-sandbox"
+    "start:vps": "xvfb-run -a electron . --no-sandbox",
+    "web": "node web/server.js"
   },
   "devDependencies": {
     "electron": "^37.1.0",
