@@ -46,19 +46,18 @@ Notes:
   challenged or blocked by Flipkart more often than home connections.
 - State lives in `~/.config/Grabix/snipe-state.json`. Never commit it.
 
-## Web mode (recommended for a VPS — no VNC, no Electron)
-
-`web/server.js` runs the same checkout engine as a plain Node server and serves the same screen in your browser,
-behind a password login.
+## Web mode (team)
 
 ```bash
-git pull && npm install --omit=dev      # --omit=dev skips downloading Electron
+npm install --omit=dev
 npm run web                             # or: pm2 start web/server.js --name snipe-web
 ```
 
-- First start prints a generated password (also saved in `~/.snipe-web/password.txt`). Set `SNIPE_PASSWORD` to choose your own.
-- Listens on `127.0.0.1:8792` only. Put an HTTPS reverse proxy in front (CloudPanel / nginx) or use an SSH tunnel.
-- Data lives in `~/.snipe-web/` (cookies, tokens encrypted with AES-256-GCM). Set `SNIPE_SECRET` to also allow saved cards.
-- Log in to Flipkart with **ACCOUNTS → LOGIN VIA OTP** (or PASTE COOKIES). "Open session" / "Capture current" are desktop-only.
-- UPI QR codes appear on the page. Card/netbank/manual payments show an **OPEN PAYMENT PAGE** button.
-- Env vars: `PORT`, `HOST`, `SNIPE_DATA`, `SNIPE_PASSWORD`, `SNIPE_SECRET`.
+- Binds to `127.0.0.1:8792`. Put nginx (or CloudPanel) in front of it with HTTPS.
+- **Admin password** comes from the environment: put `GRABIX_ADMIN_PASSWORD=...` in a `.env` file next to `package.json` (or export it). Without it, the old `password.txt` is used.
+- Sign-in is **password only**. There is no sign-up. The admin adds people at `/admin` and gets a one-time password for each.
+- Everyone gets their **own workspace** (own accounts, products, cards, settings, activity and runs). Data lives in `~/.snipe-web/users/<id>/`; the admin's own data stays in `~/.snipe-web/`.
+- **5 wrong passwords block that IP for 10 minutes.** The admin can unblock it from `/admin`.
+- **Proxy** (admin only, `/admin`): one proxy for everybody, `http://user:pass@host:port`. "Test" shows the IP Flipkart will see.
+- Set `SNIPE_SECRET` so saved cards and cookies survive restarts (people other than the admin get a key made automatically).
+- Env vars: `GRABIX_ADMIN_PASSWORD`, `SNIPE_SECRET`, `PORT`, `HOST`, `SNIPE_DATA`.

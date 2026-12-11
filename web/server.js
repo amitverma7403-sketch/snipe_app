@@ -1,763 +1,59 @@
-'use strict';
 /**
- * Grabix — runs the Grabix checkout engine as a plain Node server and serves
- * the same UI in a browser. No Electron, no VNC.
+ * Grabix gateway. This is the file you start (npm run web / pm2).
  *
- *   SNIPE_PASSWORD   login password (auto-generated on first run if unset)
- *   SNIPE_SECRET     key used to encrypt cookies/tokens/cards on disk (optional;
- *                    without it a key file is created and cards are NOT saved)
- *   PORT / HOST      default 8792 / 127.0.0.1 (put HTTPS reverse proxy in front)
- *   SNIPE_DATA       data folder (default ~/.snipe-web)
+ *  - Password-only sign-in. No usernames and no sign-up.
+ *  - The ADMIN password comes from the environment (GRABIX_ADMIN_PASSWORD or a .env file).
+ *  - The admin adds people in /admin; each person gets a password to sign in with.
+ *  - 5 wrong passwords from one IP block that IP for 10 minutes.
+ *  - Every person gets their OWN engine (web/worker.js): own accounts, products, cards,
+ *    settings, activity and runs, in their own folder. Nothing is shared between people.
+ *  - The admin can set one outgoing proxy for everybody (admin panel only).
+ *
+ * Env:  GRABIX_ADMIN_PASSWORD   admin password (falls back to SNIPE_PASSWORD, then the old password file)
+ *       SNIPE_SECRET            master key for encrypting saved cards/cookies (strongly recommended)
+ *       PORT (8792)  HOST (127.0.0.1)  SNIPE_DATA (~/.snipe-web)
  */
+'use strict';
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const net = require('node:net');
 const crypto = require('node:crypto');
+const { fork } = require('node:child_process');
+const { parseProxy, maskProxy, testProxy } = require('./proxy');
 
 const ROOT = path.join(__dirname, '..');
+
+// ─── .env (optional, never overrides real environment) ───────────────────
+try {
+  for (const line of fs.readFileSync(path.join(ROOT, '.env'), 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/i);
+    if (!m || line.trim().startsWith('#')) continue;
+    let v = m[2]; if (/^(['"]).*\1$/.test(v)) v = v.slice(1, -1);
+    if (process.env[m[1]] === undefined) process.env[m[1]] = v;
+  }
+} catch { /* no .env */ }
+
 const PORT = Number(process.env.PORT) || 8792;
 const HOST = process.env.HOST || '127.0.0.1';
 const DATA_DIR = process.env.SNIPE_DATA || path.join(os.homedir(), '.snipe-web');
-fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-const STATE_FILE = path.join(DATA_DIR, 'snipe-state.json');
-
-// ─── auth setup ────────────────────────────────────────────────────────────
-function loadPassword() {
-  if (process.env.SNIPE_PASSWORD) return { value: process.env.SNIPE_PASSWORD, generated: false };
-  const file = path.join(DATA_DIR, 'password.txt');
-  if (fs.existsSync(file)) return { value: fs.readFileSync(file, 'utf8').trim(), generated: false, file };
-  const value = crypto.randomBytes(9).toString('base64url');
-  fs.writeFileSync(file, value + '\n', { mode: 0o600 });
-  return { value, generated: true, file };
-}
-const PASSWORD = loadPassword();
-
-// ─── encryption (AES-256-GCM) for secrets at rest ─────────────────────────
-let KEY; let keyFromEnv = false;
-(function initKey() {
-  if (process.env.SNIPE_SECRET) {
-    KEY = crypto.scryptSync(process.env.SNIPE_SECRET, 'snipe-web-v1', 32);
-    keyFromEnv = true;
-    return;
-  }
-  const file = path.join(DATA_DIR, 'secret.key');
-  if (!fs.existsSync(file)) fs.writeFileSync(file, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
-  KEY = Buffer.from(fs.readFileSync(file, 'utf8').trim(), 'hex');
-})();
-const ENC_MARK = '__snipeEnc';
-function encryptSensitive(value) {
-  if (value == null || value === '' || (Array.isArray(value) && !value.length)) return value;
-  const plain = typeof value === 'string' ? value : JSON.stringify(value);
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', KEY, iv);
-  const data = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
-  return { [ENC_MARK]: true, gcm: true, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
-}
-function decryptSensitive(field, kind) {
-  if (!field || typeof field !== 'object' || Array.isArray(field) || !field[ENC_MARK] || !field.gcm) return field;
-  try {
-    const decipher = crypto.createDecipheriv('aes-256-gcm', KEY, Buffer.from(field.iv, 'base64'));
-    decipher.setAuthTag(Buffer.from(field.tag, 'base64'));
-    const plain = Buffer.concat([decipher.update(Buffer.from(field.data, 'base64')), decipher.final()]).toString('utf8');
-    return kind === 'json' ? JSON.parse(plain) : plain;
-  } catch { return null; }
-}
-
-// ─── state ─────────────────────────────────────────────────────────────────
-const defaults = {
-  targets: [],
-  settings: { pincode: '', paymentMode: 'off', quantity: 1, pollInterval: 3, parallelism: 2, bank: '', vpa: '', addressId: '', addressPincode: '', conditionalBuy: false, supercoins: false, gst: false, telegramToken: '', telegramChatId: '', notifyPlaced: true, notifyFailed: true, sound: false, imapHost: 'imap.hostinger.com', imapPort: 993, imapUser: '', imapPassword: '' },
-  accounts: [], cards: [], selectedCardId: null, events: [], orders: [], presets: [],
-};
-let currentState = null;
-let flushTimer = null;
-
-function serializeForDisk(state) {
-  const c = structuredClone(state);
-  if (c.settings?.telegramToken) c.settings.telegramToken = encryptSensitive(c.settings.telegramToken);
-  if (c.settings?.imapPassword) c.settings.imapPassword = encryptSensitive(c.settings.imapPassword);
-  for (const a of c.accounts || []) if (Array.isArray(a.cookies) && a.cookies.length) a.cookies = encryptSensitive(a.cookies);
-  for (const card of c.cards || []) {
-    // Without an operator-provided SNIPE_SECRET the key sits next to the data,
-    // so card number / CVV are kept in memory only.
-    if (!keyFromEnv) { delete card.number; delete card.cvv; continue; }
-    if (card.number) card.number = encryptSensitive(card.number);
-    if (card.cvv) card.cvv = encryptSensitive(card.cvv);
-  }
-  return c;
-}
-function deserializeFromDisk(state) {
-  const s = state.settings || {};
-  if (s.telegramToken && typeof s.telegramToken === 'object') s.telegramToken = decryptSensitive(s.telegramToken, 'string') || '';
-  if (s.imapPassword && typeof s.imapPassword === 'object') s.imapPassword = decryptSensitive(s.imapPassword, 'string') || '';
-  for (const a of state.accounts || []) {
-    if (a.cookies && !Array.isArray(a.cookies)) { const d = decryptSensitive(a.cookies, 'json'); a.cookies = Array.isArray(d) ? d : []; }
-  }
-  for (const card of state.cards || []) {
-    if (card.number && typeof card.number === 'object') card.number = decryptSensitive(card.number, 'string') || '';
-    if (card.cvv && typeof card.cvv === 'object') card.cvv = decryptSensitive(card.cvv, 'string') || '';
-  }
-  return state;
-}
-function hydrateState() {
-  if (fs.existsSync(STATE_FILE)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-      const st = deserializeFromDisk({ ...defaults, ...parsed });
-      st.settings = { ...defaults.settings, ...st.settings };
-      st.targets = (st.targets || []).map((t, i) => ({ ...t, id: t.id || `target_${t.productId || i}` }));
-      currentState = st;
-      return;
-    } catch (err) {
-      try { fs.copyFileSync(STATE_FILE, `${STATE_FILE}.corrupt-${Date.now()}`); } catch {}
-      console.error('[state] corrupt state file, backed up:', err.message);
-    }
-  }
-  currentState = structuredClone(defaults);
-}
-function flushStateNow() {
-  if (!currentState) return;
-  try {
-    const tmp = `${STATE_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(serializeForDisk(currentState), null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, STATE_FILE);
-  } catch (err) { console.error('[state] flush failed:', err.message); }
-}
-const readState = () => { if (!currentState) hydrateState(); return currentState; };
-function writeState(s) { currentState = s; flushStateNow(); }
-function writeStateDebounced(s) {
-  currentState = s;
-  if (flushTimer) return;
-  flushTimer = setTimeout(() => { flushTimer = null; flushStateNow(); }, 200);
-}
-
-// ─── SSE broadcast ─────────────────────────────────────────────────────────
-const sseClients = new Set();
-function broadcast(name, data) {
-  const msg = `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const res of sseClients) { try { res.write(msg); } catch {} }
-}
-setInterval(() => { for (const res of sseClients) { try { res.write(': ping\n\n'); } catch {} } }, 15000).unref();
-
-function emit(event) {
-  const st = readState();
-  const stamped = { at: Date.now(), ...event };
-  st.events = [stamped, ...(st.events || [])].slice(0, 100);
-  writeStateDebounced(st);
-  broadcast('event', stamped);
-}
-
-// ─── helpers ───────────────────────────────────────────────────────────────
-const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-const FETCH_TIMEOUT = { telegram: 5000, serviceability: 10000, login: 10000, checkout: 20000 };
-const cookieHeader = (cookies) => (cookies || []).map((c) => `${c.name}=${c.value}`).join('; ');
-
-function mergeSetCookies(ctx, setCookies, responseUrl) {
-  if (!ctx || !setCookies?.length) return;
-  const host = new URL(responseUrl).hostname;
-  for (const raw of setCookies) {
-    const pair = String(raw).split(';', 1)[0];
-    const sep = pair.indexOf('=');
-    if (sep <= 0) continue;
-    const name = pair.slice(0, sep).trim();
-    const value = pair.slice(sep + 1).trim();
-    const existing = ctx.cookies.find((c) => c.name === name);
-    if (existing) existing.value = value;
-    else ctx.cookies.push({ name, value, domain: `.${host}`, path: '/' });
-  }
-}
-const responseSetCookies = (response) => (typeof response.headers.getSetCookie === 'function' ? response.headers.getSetCookie() : []);
-
-async function telegramSend(text) {
-  const s = readState().settings || {};
-  if (!s.telegramToken || !s.telegramChatId) return { ok: false, error: 'Telegram token or chat id missing' };
-  try {
-    const r = await fetch(`https://api.telegram.org/bot${encodeURIComponent(s.telegramToken)}/sendMessage`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: s.telegramChatId, text }), signal: AbortSignal.timeout(FETCH_TIMEOUT.telegram),
-    });
-    return r.ok ? { ok: true } : { ok: false, error: `HTTP ${r.status}` };
-  } catch (e) { return { ok: false, error: e.message }; }
-}
-async function telegramAlert(text, kind) {
-  const s = readState().settings || {};
-  const enabled = kind === 'placed' ? s.notifyPlaced !== false : s.notifyFailed !== false;
-  if (!enabled || !s.telegramToken || !s.telegramChatId) return;
-  const r = await telegramSend(text);
-  if (!r.ok) emit({ kind: 'warn', text: `Telegram alert failed · ${r.error}` });
-}
-
-function recordOrder({ orderRef, target, accountName, grandTotal }) {
-  const st = readState();
-  const entry = { orderRef: orderRef || null, targetName: target?.name || '', productId: target?.productId || '', accountName: accountName || 'account', at: Date.now(), grandTotal: grandTotal || null };
-  st.orders = [entry, ...(st.orders || [])].slice(0, 500);
-  writeState(st);
-  broadcast('orders', st.orders);
-}
-
-// Base jar used for polling when no account is saved yet (anonymous device cookies).
-const anonJar = [
-  { name: 'T', value: Array.from({ length: 25 }, () => crypto.randomInt(0, 10)).join(''), domain: '.flipkart.com', path: '/' },
-  { name: 'Network-Type', value: '4g', domain: '.flipkart.com', path: '/' },
-];
-const pollCookies = () => {
-  const acc = (readState().accounts || []).find((a) => Array.isArray(a.cookies) && a.cookies.length);
-  return acc ? acc.cookies : anonJar;
-};
-
-// ─── polling ───────────────────────────────────────────────────────────────
-const POLL_RTT_MAX = 60;
-const pollRttBuffer = [];
-let serviceabilityDC = 2;
-async function pollServiceability(targets, pincode) {
-  const body = JSON.stringify({
-    requestContext: { products: targets.map((t) => ({ productId: t.productId })), marketplace: 'FLIPKART' },
-    locationContext: { pincode: String(pincode) },
-  });
-  const started = Date.now();
-  const response = await fetch(`https://${serviceabilityDC}.rome.api.flipkart.com/api/3/product/serviceability`, {
-    method: 'POST',
-    headers: { Accept: '*/*', 'Content-Type': 'application/json', 'X-User-Agent': 'Mozilla/5.0 FKUA/msite/0.0.3/msite/Mobile', Cookie: cookieHeader(pollCookies()) },
-    body, signal: AbortSignal.timeout(FETCH_TIMEOUT.serviceability),
-  });
-  pollRttBuffer.push(Date.now() - started);
-  while (pollRttBuffer.length > POLL_RTT_MAX) pollRttBuffer.shift();
-  broadcast('metrics', { pollRtt: pollRttBuffer.slice() });
-  const data = await response.json().catch(() => null);
-  if (response.status === 406 && data?.ERROR_MESSAGE === 'DC Change') {
-    const next = data?.META_INFO?.dcInfo?.id || data?.RESPONSE?.id;
-    if (next) serviceabilityDC = next;
-    return [];
-  }
-  if (!response.ok) throw new Error(`serviceability HTTP ${response.status}`);
-  const obj = data?.RESPONSE || data?.response || {};
-  const out = [];
-  for (const target of targets) {
-    const listing = obj[target.productId]?.listingSummary;
-    if (!listing) continue;
-    const serviceable = listing.serviceable === true || !!listing.deliveryInfo?.primaryOption?.text
-      || (Array.isArray(listing.deliveryInfo?.fasterOptions) && listing.deliveryInfo.fasterOptions.length > 0);
-    if (listing.available === true && serviceable) out.push({ ...target, pollLid: listing.listingId || null });
-  }
-  return out;
-}
-
-// ─── login (OTP) ───────────────────────────────────────────────────────────
-const LOGIN_HEADERS = {
-  Accept: '*/*', 'Accept-Language': 'en-US,en;q=0.9', 'Content-Type': 'application/json',
-  Origin: 'https://www.flipkart.com', Referer: 'https://www.flipkart.com/',
-  'X-User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/145.0.0.0 Safari/537.36 FKUA/website/42/website/Desktop',
-};
-function normalizeLoginId(raw) {
-  const v = String(raw || '').trim();
-  if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v)) return v.toLowerCase();
-  const phone = v.replace(/[\s()-]/g, '');
-  if (/^\d{10}$/.test(phone)) return `+91${phone}`;
-  if (/^91\d{10}$/.test(phone)) return `+${phone}`;
-  return v;
-}
-function newLoginCtx(identifier) {
-  return {
-    cookies: [
-      { name: 'T', value: Array.from({ length: 25 }, () => crypto.randomInt(0, 10)).join(''), domain: '.flipkart.com', path: '/' },
-      { name: 'Network-Type', value: '4g', domain: '.flipkart.com', path: '/' },
-    ],
-    dc: 1, identifier,
-  };
-}
-async function loginFetchCtx(ctx, pathname, body, depth = 0) {
-  const url = `https://${ctx.dc}.rome.api.flipkart.com${pathname}`;
-  const response = await fetch(url, {
-    method: 'POST', redirect: 'manual',
-    headers: { ...LOGIN_HEADERS, Cookie: cookieHeader(ctx.cookies) },
-    body: JSON.stringify(body), signal: AbortSignal.timeout(FETCH_TIMEOUT.login),
-  });
-  mergeSetCookies(ctx, responseSetCookies(response), url);
-  let data = null;
-  try { data = await response.json(); } catch {}
-  if (response.status === 406 && data?.ERROR_MESSAGE === 'DC Change' && depth < 3) {
-    const nextDC = data?.META_INFO?.dcInfo?.id || data?.RESPONSE?.id;
-    if (nextDC && nextDC !== ctx.dc) { ctx.dc = nextDC; return loginFetchCtx(ctx, pathname, body, depth + 1); }
-  }
-  return { response, data };
-}
-const loginCtxs = new Map(); // requestId -> ctx
-const LOGIN_TIMEOUT_MS = 5 * 60_000;
-async function sendLoginOtp(rawPhone) {
-  const phone = normalizeLoginId(rawPhone);
-  if (!phone) throw new Error('Enter a mobile number or email address.');
-  const ctx = newLoginCtx(phone);
-  const status = await loginFetchCtx(ctx, '/api/6/user/signup/status', { loginId: [phone], supportAllStates: true });
-  const accStatus = status.data?.RESPONSE?.userDetails?.[phone];
-  if (status.response.status === 200 && ['NOT_FOUND', 'NOT_REGISTERED'].includes(accStatus)) throw new Error(`Flipkart has no account for "${phone}".`);
-  const result = await loginFetchCtx(ctx, '/api/7/user/otp/generate', { loginId: phone });
-  if (result.response.status !== 200) {
-    const code = result.data?.errorCode || result.data?.RESPONSE?.errorCode;
-    if (code === 'LOGIN_1004') throw new Error('Too many OTP requests — wait before trying again.');
-    throw new Error(`Send OTP failed (${result.response.status}) ${result.data?.ERROR_MESSAGE || result.data?.RESPONSE?.errorMessage || ''}`.trim());
-  }
-  const requestId = result.data?.RESPONSE?.requestId || result.data?.requestId || result.data?.['REQUEST-ID'];
-  if (!requestId) throw new Error('OTP sent but Flipkart returned no request ID.');
-  ctx.requestId = String(requestId);
-  loginCtxs.set(ctx.requestId, ctx);
-  setTimeout(() => loginCtxs.delete(ctx.requestId), LOGIN_TIMEOUT_MS).unref();
-  return { requestId: ctx.requestId, emailMask: result.data?.RESPONSE?.emailMask, smsServers: result.data?.RESPONSE?.smsServers };
-}
-async function verifyLoginOtp({ phone: rawPhone, otp: rawOtp, requestId }) {
-  const phone = normalizeLoginId(rawPhone);
-  const otp = String(rawOtp || '').trim();
-  if (!otp) throw new Error('Enter the OTP.');
-  const ctx = loginCtxs.get(requestId);
-  if (!ctx || ctx.identifier !== phone) throw new Error('This OTP request has expired. Send a new OTP.');
-  const { response, data } = await loginFetchCtx(ctx, '/api/1/user/login/otp', { userId: phone, requestId, otp });
-  if (![200, 302].includes(response.status)) throw new Error(`Verify OTP failed (${response.status}) ${data?.ERROR_MESSAGE || ''}`.trim());
-  const errorMessage = data?.RESPONSE?.errorMessage || data?.RESPONSE?.error;
-  if (errorMessage) throw new Error(String(errorMessage));
-  await delay(250);
-  if (!ctx.cookies.some((c) => c.name === 'at' && c.value?.length >= 10)) throw new Error('OTP verified but no Flipkart session token was created.');
-  loginCtxs.delete(requestId);
-  return ctx.cookies;
-}
-function parseCookieHeader(raw) {
-  return String(raw || '').split(/;\s*/).filter(Boolean).map((part) => {
-    const sep = part.indexOf('=');
-    if (sep < 1) return null;
-    const name = part.slice(0, sep).trim();
-    if (!name) return null;
-    return { name, value: part.slice(sep + 1).trim(), domain: '.flipkart.com', path: '/', secure: true, httpOnly: false, expirationDate: Math.floor(Date.now() / 1000) + 86400 };
-  }).filter(Boolean);
-}
-
-// ─── engine bridge (replaces chrome.* APIs the engine expects) ────────────
-const checkoutContexts = new Map();
-let runCheckout; let engineReady; let DC_POOL;
-function installBridge() {
-  global.chrome = {
-    cookies: { getAll: async () => pollCookies() },
-    runtime: {
-      sendMessage: async (message) => {
-        if (!message) return { ok: false, error: 'Empty runtime message' };
-        if (message.type === 'LOG') { emit({ kind: message.kind || 'info', text: message.text || '' }); return { ok: true }; }
-        if (message.type === 'UPI_QR_READY') { emit({ kind: 'action', text: `[${message.accountName || 'account'}] UPI QR ready` }); return { ok: true }; }
-        if (message.type === 'ACCOUNT_SESSION_START') { checkoutContexts.set(message.ctxId, { cookies: message.cookies || [], accountId: message.accountId || null }); return { ok: true }; }
-        if (message.type === 'ACCOUNT_SESSION_END') {
-          const ctx = checkoutContexts.get(message.ctxId);
-          const cookies = ctx?.cookies ? [...ctx.cookies] : [];
-          checkoutContexts.delete(message.ctxId);
-          return { ok: true, cookies };
-        }
-        if (message.type === 'FK_FETCH') {
-          const ctx = checkoutContexts.get(message.ctxId);
-          const cookies = ctx?.cookies?.length ? ctx.cookies : pollCookies();
-          const response = await fetch(message.url, {
-            method: message.method || 'GET',
-            headers: { ...(message.headers || {}), Cookie: cookieHeader(cookies) },
-            body: message.body, redirect: 'follow', signal: AbortSignal.timeout(FETCH_TIMEOUT.checkout),
-          });
-          if (ctx) mergeSetCookies(ctx, responseSetCookies(response), message.url);
-          return { ok: true, status: response.status, statusText: response.statusText, finalUrl: response.url, bodyText: await response.text() };
-        }
-        return { ok: true };
-      },
-    },
-  };
-}
-async function loadEngine() {
-  if (!engineReady) {
-    installBridge();
-    engineReady = (async () => {
-      const schema = await import(path.join(ROOT, 'engine', 'schema.js'));
-      DC_POOL = schema.DC_POOL;
-      const co = await import(path.join(ROOT, 'engine', 'checkout.js'));
-      runCheckout = co.runCheckout;
-      return co;
-    })();
-  }
-  return engineReady;
-}
-
-// ─── payments: pending pages (POST/GET handoff) + UPI QR ───────────────────
-const pendingPays = new Map(); // id -> { action, label, at }
-function registerPay(label, action) {
-  const id = crypto.randomBytes(10).toString('hex');
-  pendingPays.set(id, { action, label, at: Date.now() });
-  setTimeout(() => pendingPays.delete(id), 30 * 60_000).unref();
-  broadcast('pay', { id, label, url: `/pay/${id}` });
-  emit({ kind: 'hit', text: `Payment page is ready for ${label}. Press "Open payment page".` });
-  return id;
-}
-function renderPayRedirect(action) {
-  const method = String(action.method || 'GET').toUpperCase();
-  const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  if (method === 'GET') return { redirect: action.target };
-  const fields = Object.entries(action.params || {}).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('');
-  return { html: `<!doctype html><meta charset="utf-8"><title>Redirecting…</title><body style="background:#0a0a0b;color:#ccc;font:14px sans-serif;padding:30px">Redirecting to payment page…<form id="f" method="POST" action="${esc(action.target)}">${fields}</form><script>document.getElementById('f').submit()</script>` };
-}
-
-async function pollUpiCompletion(paymentTarget, pending, account) {
-  const engine = await loadEngine();
-  try {
-    const result = await engine.completeUpiPayment(pending, account);
-    if (result?.ok && result.headless) {
-      broadcast('upi-status', { targetId: paymentTarget.id, kind: 'success', orderRef: result.orderRef || null });
-      emit({ kind: 'ok', text: `UPI order placed · ${paymentTarget.name}${result.orderRef ? ` · ${result.orderRef}` : ''}` });
-      telegramAlert(`UPI order placed\n${paymentTarget.name}${result.orderRef ? `\nOrder: ${result.orderRef}` : ''}`, 'placed');
-      recordOrder({ orderRef: result.orderRef, target: paymentTarget, accountName: account?.name, grandTotal: null });
-    } else {
-      const reason = result?.reason || 'UPI payment did not complete';
-      broadcast('upi-status', { targetId: paymentTarget.id, kind: 'failed', reason });
-      emit({ kind: 'err', text: `UPI payment failed · ${paymentTarget.name} · ${reason}` });
-      telegramAlert(`UPI payment failed\n${paymentTarget.name}\n${reason}`, 'failed');
-    }
-  } catch (err) {
-    broadcast('upi-status', { targetId: paymentTarget.id, kind: 'failed', reason: err.message });
-    emit({ kind: 'err', text: `UPI polling error · ${paymentTarget.name} · ${err.message}` });
-  }
-}
-
-// ─── lanes / checkout ──────────────────────────────────────────────────────
-const laneStates = new Map();
-const broadcastLanes = () => broadcast('lanes', [...laneStates.values()]);
-function updateLane(id, patch) {
-  laneStates.set(id, { ...(laneStates.get(id) || { id, phase: 'queued', startedAt: Date.now() }), ...patch, id });
-  broadcastLanes();
-}
-const checkoutInFlight = new Set();
-const paymentReadyProducts = new Set();
-const checkoutCooldown = new Map();
-const CHECKOUT_COOLDOWN_MS = 20_000;
-let trackingActive = false;
-let trackingRunId = 0;
-
-function checkoutConfig(config = {}) {
-  const out = {
-    pmode: config.paymentMode || 'off', pincode: config.pincode || '',
-    qty: Math.max(1, Number(config.quantity) || 1), poll_interval: Number(config.pollInterval) || 3,
-    bank: config.bank || '', vpa: config.vpa || '', addressId: config.addressId || '', addressPincode: config.addressPincode || '',
-    conditional_buy: !!config.conditionalBuy, supercoins_apply: !!config.supercoins, GST_apply: !!config.gst,
-    affid: config.affiliateId || 'growthte', affExtParam2: config.affiliateExtParam || '1215048',
-    deferUpi: config.paymentMode === 'upi',
-  };
-  if (out.pmode === 'creditcard') {
-    const st = readState();
-    const card = (st.cards || []).find((c) => c.id === st.selectedCardId);
-    if (card && card.number && card.expiry && card.cvv) out.card = { number: card.number, expiry: card.expiry, cvv: card.cvv };
-  }
-  return out;
-}
-
-async function runParallelCheckout(targets, config) {
-  await loadEngine();
-  const accounts = (readState().accounts || []).filter((a) => Array.isArray(a.cookies) && a.cookies.length);
-  if (!accounts.length) {
-    emit({ kind: 'err', text: 'No logged-in account. Open ACCOUNTS → LOGIN VIA OTP (or PASTE COOKIES) first.' });
-    return;
-  }
-  const jobs = targets.flatMap((target) => accounts.map((account) => ({ target, account })));
-  const seen = new Set();
-  const unique = jobs.filter((j) => { const k = `${j.target.productId || j.target.id}:${j.account.id}`; if (seen.has(k)) return false; seen.add(k); return true; });
-  const dcOffset = Math.floor(Math.random() * DC_POOL.length);
-  unique.forEach((job, i) => {
-    job.startDc = DC_POOL[(i + dcOffset) % DC_POOL.length];
-    job.jobId = `${job.target.productId || job.target.id}:${job.account.id}`;
-    updateLane(job.jobId, { label: `${job.target.name} · ${job.account.name}`, phase: 'queued', detail: `DC=${job.startDc}`, startedAt: Date.now() });
-  });
-  const limit = Math.max(1, Math.min(Number(config.parallelism) || 1, unique.length || 1));
-  let cursor = 0;
-  const worker = async (lane) => {
-    while (cursor < unique.length) {
-      const job = unique[cursor++];
-      const label = `${job.target.name} · ${job.account.name}`;
-      await delay(40 + Math.floor(Math.random() * 81));
-      updateLane(job.jobId, { phase: 'running', detail: `lane ${lane} · DC=${job.startDc}` });
-      emit({ kind: 'action', text: `Buying: ${label}` });
-      try {
-        const result = await runCheckout(job.target, checkoutConfig(config), job.account, { startDc: job.startDc });
-        const payTarget = { ...job.target, id: `${job.target.productId}:${job.account.id}`, name: label };
-        if (result?.openTab?.target) {
-          paymentReadyProducts.add(job.target.productId);
-          registerPay(label, result.openTab);
-          updateLane(job.jobId, { phase: 'payment', detail: 'payment page ready' });
-        } else if (result?.upiPending) {
-          paymentReadyProducts.add(job.target.productId);
-          const p = result.upiPending;
-          broadcast('upi', { targetId: payTarget.id, accountName: label, qrCode: p.qr_code || '', upiIntent: p.upi_intent || '', pollingText: p.polling_text || 'Scan to pay', expiry: p.expiry_time || '' });
-          emit({ kind: 'action', text: `UPI QR code ready for ${label}. Scan it on this screen.` });
-          updateLane(job.jobId, { phase: 'upi', detail: 'QR delivered' });
-          pollUpiCompletion(payTarget, p, job.account)
-            .then(() => updateLane(job.jobId, { phase: 'done', detail: 'UPI finished' }))
-            .catch((err) => updateLane(job.jobId, { phase: 'error', detail: err.message }));
-        }
-        if (result?.headless) {
-          paymentReadyProducts.add(job.target.productId);
-          const text = result.orderRef ? `Order confirmed\n${label}\nOrder: ${result.orderRef}` : `Order submitted and confirmed\n${label}\nOrder ID unavailable in response; verify in Flipkart Orders`;
-          emit({ kind: 'ok', text: text.replace(/\n/g, ' · ') });
-          telegramAlert(text, 'placed');
-          updateLane(job.jobId, { phase: 'done', detail: result.orderRef || 'placed' });
-          recordOrder({ orderRef: result.orderRef, target: job.target, accountName: job.account.name, grandTotal: result.grandTotal });
-        } else if (!result?.openTab && !result?.upiPending) {
-          emit({ kind: 'hit', text: `Ready to pay: ${label}` });
-          updateLane(job.jobId, { phase: 'done', detail: 'ready' });
-        }
-      } catch (error) {
-        const reason = error?.message || String(error);
-        emit({ kind: 'err', text: `Could not buy: ${label} · ${reason}` });
-        telegramAlert(`Checkout failed\n${label}\n${reason}`, 'failed');
-        updateLane(job.jobId, { phase: 'error', detail: reason });
-      } finally {
-        const cur = readState();
-        const idx = (cur.accounts || []).findIndex((a) => a.id === job.account.id);
-        if (idx >= 0 && Array.isArray(job.account.cookies) && job.account.cookies.length) {
-          cur.accounts[idx] = { ...cur.accounts[idx], cookies: job.account.cookies, cookiesUpdatedAt: Date.now() };
-          writeState(cur);
-        }
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: limit }, (_, i) => worker(i + 1)));
-  emit({ kind: 'ok', text: `Finished ${unique.length} buying job${unique.length === 1 ? '' : 's'}.` });
-}
-
-async function runTrackingLoop(targets, config, runId) {
-  const init = { ...config, ...readState().settings };
-  const pincode = String(init.pincode || '').trim();
-  if (!/^\d{6}$/.test(pincode)) { emit({ kind: 'err', text: 'Paused. Enter a valid 6-digit delivery pincode.' }); return; }
-  emit({ kind: 'action', text: `Checking Flipkart every ${init.pollInterval || 3}s for ${targets.length} product${targets.length === 1 ? '' : 's'} (pincode ${pincode}).` });
-  let emptyPolls = 0;
-  while (trackingActive && trackingRunId === runId) {
-    try {
-      const live = readState();
-      const liveTargets = live.targets || [];
-      const liveConfig = { ...config, ...live.settings };
-      const key = (items) => items.map((i) => i.productId || i.id).join('|');
-      if (key(liveTargets) !== key(targets)) { targets = liveTargets; emit({ kind: 'info', text: `Product list updated: ${targets.length}` }); }
-      const livePin = String(liveConfig.pincode || '').trim();
-      if (!/^\d{6}$/.test(livePin)) { emit({ kind: 'warn', text: 'Waiting. Enter a valid 6-digit delivery pincode.' }); await delay(1000); continue; }
-      const available = await pollServiceability(targets, livePin);
-      const now = Date.now();
-      const hits = available.filter((t) => !checkoutInFlight.has(t.productId) && !paymentReadyProducts.has(t.productId) && (checkoutCooldown.get(t.productId) || 0) <= now);
-      if (hits.length) {
-        emptyPolls = 0;
-        hits.forEach((t) => checkoutInFlight.add(t.productId));
-        emit({ kind: 'hit', text: `Stock found for ${hits.length} product${hits.length === 1 ? '' : 's'}. Buying now.` });
-        runParallelCheckout(hits, liveConfig)
-          .catch((e) => emit({ kind: 'err', text: `Checkout engine stopped · ${e.message}` }))
-          .finally(() => hits.forEach((t) => {
-            checkoutInFlight.delete(t.productId);
-            if (!paymentReadyProducts.has(t.productId)) checkoutCooldown.set(t.productId, Date.now() + CHECKOUT_COOLDOWN_MS);
-          }));
-      } else if (++emptyPolls % 10 === 0) {
-        emit({ kind: 'info', text: `Still watching ${targets.length} product${targets.length === 1 ? '' : 's'}. Not in stock yet.` });
-      }
-    } catch (error) { emit({ kind: 'warn', text: `Could not reach Flipkart: ${error.message}` }); }
-    const interval = Number(readState().settings?.pollInterval || config.pollInterval || 3);
-    await delay(Math.max(1000, interval * 1000));
-  }
-  emit({ kind: 'info', text: 'Stopped.' });
-}
-
-// ─── IMAP ──────────────────────────────────────────────────────────────────
-function imapClient() {
-  const { ImapFlow } = require('imapflow');
-  const s = readState().settings || {};
-  if (!s.imapHost || !s.imapUser || !s.imapPassword) return null;
-  return new ImapFlow({ host: s.imapHost, port: Number(s.imapPort) || 993, secure: true, auth: { user: s.imapUser, pass: s.imapPassword }, logger: false, disableAutoIdle: true });
-}
-
-// ─── IPC-equivalent handlers (same channel names as the Electron app) ─────
-const batchLoginCtxs = new Map();
-const handlers = {
-  'state:get': () => readState(),
-  'state:save': (incoming) => {
-    const current = readState();
-    const merged = { ...incoming, orders: current.orders || [] };
-    if (Array.isArray(incoming?.accounts)) {
-      merged.accounts = incoming.accounts.map((acc) => {
-        const live = (current.accounts || []).find((a) => a.id === acc.id);
-        if (live && (live.cookiesUpdatedAt || 0) > (acc.cookiesUpdatedAt || 0)) return { ...acc, cookies: live.cookies, cookiesUpdatedAt: live.cookiesUpdatedAt };
-        return acc;
-      });
-    }
-    writeState(merged);
-    return merged;
-  },
-  'account:capture-current': () => ({ ok: false, error: 'Web mode has no browser session. Use LOGIN VIA OTP or PASTE COOKIES.' }),
-  'account:parse-cookies': (raw) => {
-    const cookies = parseCookieHeader(raw);
-    return cookies.length ? { ok: true, cookies } : { ok: false, error: 'Paste a valid Cookie header, for example: session_id=...; ...' };
-  },
-  'login:send-otp': async (phone) => { try { return { ok: true, ...(await sendLoginOtp(phone)) }; } catch (e) { return { ok: false, error: e.message }; } },
-  'login:verify-otp': async (payload) => { try { const cookies = await verifyLoginOtp(payload || {}); return { ok: true, cookies, cookieCount: cookies.length }; } catch (e) { return { ok: false, error: e.message }; } },
-  'login:cancel': () => ({ ok: true }),
-  'login:batch-send': async (items) => {
-    batchLoginCtxs.clear();
-    const results = [];
-    for (const item of items || []) {
-      const phone = normalizeLoginId(item.identifier);
-      if (!phone) { results.push({ id: item.id, ok: false, error: 'Invalid identifier' }); continue; }
-      const ctx = newLoginCtx(phone);
-      ctx.nickname = item.nickname;
-      try {
-        const { response, data } = await loginFetchCtx(ctx, '/api/7/user/otp/generate', { loginId: phone });
-        if (response.status !== 200) {
-          const code = data?.errorCode || data?.RESPONSE?.errorCode;
-          if (code === 'LOGIN_1004') throw new Error('Too many OTP requests — wait before retrying.');
-          throw new Error(`Send OTP failed (${response.status}) ${data?.ERROR_MESSAGE || ''}`.trim());
-        }
-        const requestId = data?.RESPONSE?.requestId || data?.requestId || data?.['REQUEST-ID'];
-        if (!requestId) throw new Error('Flipkart returned no requestId');
-        ctx.requestId = String(requestId);
-        batchLoginCtxs.set(item.id, ctx);
-        results.push({ id: item.id, ok: true, requestId: ctx.requestId, emailMask: data?.RESPONSE?.emailMask });
-      } catch (err) { results.push({ id: item.id, ok: false, error: err.message }); }
-      await delay(350);
-    }
-    return results;
-  },
-  'login:batch-verify': async (verifications) => {
-    const results = [];
-    for (const item of verifications || []) {
-      const ctx = batchLoginCtxs.get(item.id);
-      if (!ctx) { results.push({ id: item.id, ok: false, error: 'Session expired — resend OTP' }); continue; }
-      try {
-        const { response, data } = await loginFetchCtx(ctx, '/api/1/user/login/otp', { userId: ctx.identifier, requestId: ctx.requestId, otp: item.otp });
-        if (![200, 302].includes(response.status)) throw new Error(`Verify OTP failed (${response.status}) ${data?.ERROR_MESSAGE || ''}`.trim());
-        const em = data?.RESPONSE?.errorMessage || data?.RESPONSE?.error;
-        if (em) throw new Error(String(em));
-        await delay(250);
-        if (!ctx.cookies.find((c) => c.name === 'at' && c.value?.length >= 10)) throw new Error('OTP verified but no session token was created');
-        batchLoginCtxs.delete(item.id);
-        results.push({ id: item.id, ok: true, cookies: ctx.cookies, cookieCount: ctx.cookies.length });
-      } catch (err) { results.push({ id: item.id, ok: false, error: err.message }); }
-    }
-    return results;
-  },
-  'data:export-desktop': () => ({ ok: true, state: readState(), web: true }),
-  'data:import': (raw) => {
-    try {
-      raw = raw || {};
-      const imported = {
-        targets: raw.targets || raw.watchlist || [], accounts: raw.accounts || [], cards: raw.cards || raw.saved_cards || [],
-        selectedCardId: raw.selectedCardId || raw.selected_card_id || null, events: raw.events || [],
-        settings: { ...raw.settings, ...(raw.sync || {}) },
-      };
-      const st = readState();
-      const targets = [...st.targets, ...imported.targets.map((t) => ({ ...t, id: t.id || `target_${t.productId || `${Date.now()}_${Math.random()}`}` }))]
-        .filter((t, i, all) => all.findIndex((x) => (x.productId || x.id) === (t.productId || t.id)) === i);
-      const seen = new Set(st.accounts.map((a) => a.id).filter(Boolean));
-      const merged = { ...st, ...imported, settings: { ...st.settings, ...imported.settings }, targets, accounts: [...st.accounts, ...imported.accounts.filter((a) => !seen.has(a.id))], orders: st.orders };
-      writeState(merged);
-      return { ok: true, state: merged };
-    } catch (e) { return { ok: false, error: e.message }; }
-  },
-  'session:open': () => true,
-  'tracking:status': () => ({ active: trackingActive }),
-  'targets:launch': (payload) => {
-    const { targets, config } = payload;
-    trackingActive = true; trackingRunId += 1;
-    const runId = trackingRunId;
-    emit({ kind: 'ok', text: `Started. Watching ${targets.length} product${targets.length === 1 ? '' : 's'}.` });
-    runTrackingLoop(targets, config, runId).catch((e) => emit({ kind: 'err', text: `API tracking stopped · ${e.message}` }));
-    return true;
-  },
-  'targets:close': () => {
-    trackingActive = false; trackingRunId += 1;
-    paymentReadyProducts.clear(); checkoutInFlight.clear(); checkoutCooldown.clear(); pendingPays.clear();
-    laneStates.clear(); broadcastLanes();
-    emit({ kind: 'warn', text: 'Stopped. All buying jobs cleared.' });
-    return true;
-  },
-  'lanes:stop': (jobId) => {
-    if (!jobId) return { ok: false, error: 'lane id missing' };
-    if (!laneStates.get(jobId)) return { ok: false, error: 'lane not found' };
-    updateLane(jobId, { phase: 'error', detail: 'cancel requested (in-flight jobs finish)' });
-    return { ok: true };
-  },
-  'address:push-all': async (addressData) => {
-    const accounts = readState().accounts || [];
-    if (!accounts.length) return { ok: false, error: 'No saved accounts.' };
-    const engine = await loadEngine();
-    const results = [];
-    for (const account of accounts) {
-      const ctx = engine.createCheckoutContext(account);
-      checkoutContexts.set(ctx.id, { cookies: [...(account.cookies || [])], accountId: account.id });
-      try {
-        await engine.addAddress(ctx, addressData);
-        const updated = checkoutContexts.get(ctx.id)?.cookies;
-        if (updated?.length) {
-          const live = readState();
-          const idx = live.accounts.findIndex((a) => a.id === account.id);
-          if (idx >= 0) { live.accounts[idx] = { ...live.accounts[idx], cookies: [...updated], cookiesUpdatedAt: Date.now() }; writeStateDebounced(live); }
-        }
-        results.push({ accountName: account.name, ok: true });
-        emit({ kind: 'ok', text: `Address added · ${account.name}` });
-      } catch (err) {
-        results.push({ accountName: account.name, ok: false, error: err.message });
-        emit({ kind: 'err', text: `Address failed · ${account.name} · ${err.message}` });
-      } finally { checkoutContexts.delete(ctx.id); }
-    }
-    return { ok: true, results };
-  },
-  'imap:test': async () => {
-    const client = imapClient();
-    if (!client) return { ok: false, error: 'Fill host, user, and password first.' };
-    try { await client.connect(); await client.logout(); return { ok: true }; }
-    catch (err) { try { await client.logout(); } catch {} return { ok: false, error: err.message }; }
-  },
-  'imap:fetch-otps': async (identifiers) => {
-    const client = imapClient();
-    if (!client) return { ok: false, error: 'IMAP not configured.' };
-    const idSet = new Set((identifiers || []).map((id) => id.toLowerCase()));
-    const otps = {};
-    try {
-      await client.connect();
-      const lock = await client.getMailboxLock('INBOX');
-      try {
-        const uids = await client.search({ since: new Date(Date.now() - 15 * 60 * 1000) }, { uid: true });
-        if (uids.length) {
-          for await (const msg of client.fetch(uids.slice(-60), { envelope: true, source: true }, { uid: true })) {
-            const from = (msg.envelope?.from?.[0]?.address || '').toLowerCase();
-            const subject = (msg.envelope?.subject || '').toLowerCase();
-            if (!from.includes('flipkart') && !subject.includes('otp') && !subject.includes('one time')) continue;
-            const toAddr = (msg.envelope?.to?.[0]?.address || '').toLowerCase();
-            if (!idSet.has(toAddr) || otps[toAddr]) continue;
-            const raw = Buffer.isBuffer(msg.source) ? msg.source.toString('utf-8') : String(msg.source || '');
-            const m = raw.match(/\b([1-9][0-9]{5})\b/);
-            if (m) otps[toAddr] = m[1];
-          }
-        }
-      } finally { lock.release(); }
-      await client.logout();
-      return { ok: true, otps };
-    } catch (err) { try { await client.logout(); } catch {} return { ok: false, error: err.message }; }
-  },
-  'telegram:test': () => telegramSend('Grabix · Telegram test alert · ' + new Date().toLocaleString()),
-};
-
-// ─── HTTP server ───────────────────────────────────────────────────────────
-const sessions = new Map(); // token -> expiry
+fs.mkdirSync(path.join(DATA_DIR, 'users'), { recursive: true, mode: 0o700 });
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const CONFIG_FILE = path.join(DATA_DIR, 'gateway.json');
 const SESSION_TTL = 7 * 24 * 3600 * 1000;
-const loginAttempts = new Map(); // ip -> [timestamps]
-function parseCookies(req) {
-  const out = {};
-  for (const part of String(req.headers.cookie || '').split(/;\s*/)) { const i = part.indexOf('='); if (i > 0) out[part.slice(0, i)] = decodeURIComponent(part.slice(i + 1)); }
-  return out;
-}
-function isAuthed(req) {
-  const tok = parseCookies(req).snipe_sess;
-  const exp = tok && sessions.get(tok);
-  if (!exp) return false;
-  if (exp < Date.now()) { sessions.delete(tok); return false; }
-  return true;
-}
-const safeEqual = (a, b) => {
-  const ha = crypto.createHash('sha256').update(String(a)).digest();
-  const hb = crypto.createHash('sha256').update(String(b)).digest();
-  return crypto.timingSafeEqual(ha, hb);
-};
-function clientIp(req) { return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(); }
-function readBody(req, limit = 8 * 1024 * 1024) {
+const MAX_FAILS = 5;
+const BLOCK_MS = Number(process.env.GRABIX_BLOCK_MS) || 10 * 60 * 1000;
+const GATEWAY_TOKEN = crypto.randomBytes(32).toString('hex');
+
+// ─── small helpers ───────────────────────────────────────────────────────
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function writeJson(file, data) { const tmp = file + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 }); fs.renameSync(tmp, file); }
+function readJson(file, fallback) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } }
+const SEC = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' };
+function send(res, status, body, type = 'text/html; charset=utf-8', extra = {}) { res.writeHead(status, { 'Content-Type': type, ...SEC, ...extra }); res.end(body); }
+function redirect(res, to, extra = {}) { res.writeHead(302, { Location: to, ...SEC, ...extra }); res.end(); }
+function readBody(req, limit = 16 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = []; let size = 0;
     req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('Body too large')); req.destroy(); } else chunks.push(c); });
@@ -765,107 +61,340 @@ function readBody(req, limit = 8 * 1024 * 1024) {
     req.on('error', reject);
   });
 }
-const SEC_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' };
-function send(res, status, body, type = 'text/plain; charset=utf-8', extra = {}) {
-  res.writeHead(status, { 'Content-Type': type, ...SEC_HEADERS, ...extra });
-  res.end(body);
+const safeEqual = (a, b) => crypto.timingSafeEqual(crypto.createHash('sha256').update(String(a)).digest(), crypto.createHash('sha256').update(String(b)).digest());
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(/;\s*/)) { const i = part.indexOf('='); if (i > 0) out[part.slice(0, i)] = decodeURIComponent(part.slice(i + 1)); }
+  return out;
 }
-const LOGIN_HTML = (err) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Grabix · Sign in</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#e6ecf0;color:#14202b;font:16px/1.4 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif}form{background:#fff;border:1px solid #c9d4dc;border-radius:18px;padding:32px;width:min(360px,calc(100% - 32px));box-shadow:0 24px 48px -30px rgba(20,32,43,.55)}h1{margin:0 0 4px;font-size:34px;letter-spacing:-1px;font-weight:800}p.sub{margin:0 0 22px;color:#44566a;font-size:15px}label{display:block;font-weight:600;font-size:14px;margin-bottom:6px}input{width:100%;padding:12px 14px;border:1.5px solid #c9d4dc;border-radius:10px;font:inherit;margin-bottom:14px;background:#fff;color:inherit}input:focus{outline:3px solid #f5c518;outline-offset:1px;border-color:#0b7a53}button{width:100%;padding:13px;background:#14202b;border:0;border-radius:10px;color:#fff;cursor:pointer;font:700 16px inherit;font-family:inherit}button:hover{background:#22364a}p.err{color:#8e2a1f;background:#fbe4e1;border-radius:10px;padding:10px 12px;margin:0 0 14px;font-size:14px}</style></head><body><form method="POST" action="/login"><h1>Grabix</h1><p class="sub">Sign in to continue</p>${err ? `<p class="err">${err}</p>` : ''}<label for="pw">Password</label><input id="pw" type="password" name="password" autofocus autocomplete="current-password"><button>Sign in</button></form></body></html>`;
+// Only trust X-Forwarded-For when the connection comes from this machine (nginx).
+function clientIp(req) {
+  const direct = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+  if (direct === '127.0.0.1' || direct === '::1') {
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim().replace(/^::ffff:/, '');
+    if (xff) return xff;
+  }
+  return direct || 'unknown';
+}
+const isHttps = (req) => req.headers['x-forwarded-proto'] === 'https';
 
-const STATIC = {
-  '/renderer.js': ['renderer.js', 'text/javascript; charset=utf-8'],
-  '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
-  '/icon.png': ['icon.png', 'image/png'],
-  '/web/shim.js': ['web/shim.js', 'text/javascript; charset=utf-8'],
-};
-function renderIndex() {
-  let html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
-  html = html.replace("connect-src 'none'", "connect-src 'self'");
-  html = html.replace('<script src="renderer.js"></script>', '<script src="/web/shim.js"></script><script src="/renderer.js"></script>');
-  html = html.replace('<link rel="stylesheet" href="styles.css">', '<link rel="stylesheet" href="/styles.css">');
-  html = html.replace('<html lang="en">', '<html lang="en" data-web="1">');
-    return html;
+// ─── admin password ──────────────────────────────────────────────────────
+function loadAdminPassword() {
+  if (process.env.GRABIX_ADMIN_PASSWORD) return { value: process.env.GRABIX_ADMIN_PASSWORD, from: 'GRABIX_ADMIN_PASSWORD' };
+  if (process.env.SNIPE_PASSWORD) return { value: process.env.SNIPE_PASSWORD, from: 'SNIPE_PASSWORD' };
+  const file = path.join(DATA_DIR, 'password.txt');
+  if (fs.existsSync(file)) return { value: fs.readFileSync(file, 'utf8').trim(), from: file };
+  const value = crypto.randomBytes(9).toString('base64url');
+  fs.writeFileSync(file, value + '\n', { mode: 0o600 });
+  return { value, from: file, generated: true };
 }
+const ADMIN_PASSWORD = loadAdminPassword();
+
+// ─── people ──────────────────────────────────────────────────────────────
+const MASTER_KEY = (() => {
+  if (process.env.SNIPE_SECRET) return process.env.SNIPE_SECRET;
+  const file = path.join(DATA_DIR, 'master.key');
+  if (!fs.existsSync(file)) fs.writeFileSync(file, crypto.randomBytes(32).toString('hex') + '\n', { mode: 0o600 });
+  return fs.readFileSync(file, 'utf8').trim();
+})();
+const userSecret = (id) => crypto.createHmac('sha256', MASTER_KEY).update('user:' + id).digest('hex');
+
+let users = readJson(USERS_FILE, []);           // [{id,name,salt,hash,disabled,createdAt,lastLogin}]
+const saveUsers = () => writeJson(USERS_FILE, users);
+const hashPw = (pw, salt) => crypto.scryptSync(pw, salt, 32).toString('hex');
+const ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+function newPassword() { let out = ''; const b = crypto.randomBytes(12); for (const x of b) out += ALPHABET[x % ALPHABET.length]; return out; }
+const ADMIN = { id: 'admin', name: 'Admin', admin: true, dir: DATA_DIR };
+const dirOf = (u) => (u.id === 'admin' ? DATA_DIR : path.join(DATA_DIR, 'users', u.id));
+
+// Returns {user} | {disabled:true} | null. Checks everyone so timing does not reveal who matched.
+function checkPassword(pw) {
+  let hit = safeEqual(pw, ADMIN_PASSWORD.value) ? { user: ADMIN } : null;
+  let off = false;
+  for (const u of users) {
+    const ok = crypto.timingSafeEqual(Buffer.from(hashPw(pw, u.salt), 'hex'), Buffer.from(u.hash, 'hex'));
+    if (ok && !hit) { if (u.disabled) off = true; else hit = { user: { id: u.id, name: u.name, admin: false } }; }
+  }
+  return hit || (off ? { disabled: true } : null);
+}
+
+// ─── outgoing proxy (admin only) ─────────────────────────────────────────
+let config = readJson(CONFIG_FILE, { proxy: '' });
+const saveConfig = () => writeJson(CONFIG_FILE, config);
+
+// ─── sessions + brute-force block ────────────────────────────────────────
+const sessions = new Map();   // token -> {userId, exp, flash}
+const attempts = new Map();   // ip -> {fails, blockedUntil}
+setInterval(() => {
+  const now = Date.now();
+  for (const [t, s] of sessions) if (s.exp < now) sessions.delete(t);
+  for (const [ip, a] of attempts) if (a.blockedUntil < now && !a.fails) attempts.delete(ip);
+}, 60_000).unref();
+function blockedMinutes(ip) { const a = attempts.get(ip); return a && a.blockedUntil > Date.now() ? Math.ceil((a.blockedUntil - Date.now()) / 60000) : 0; }
+function recordFail(ip) {
+  const a = attempts.get(ip) || { fails: 0, blockedUntil: 0 };
+  a.fails += 1;
+  if (a.fails >= MAX_FAILS) { a.fails = 0; a.blockedUntil = Date.now() + BLOCK_MS; }
+  attempts.set(ip, a);
+  return a;
+}
+function sessionOf(req) {
+  const tok = parseCookies(req).grabix_sess;
+  const s = tok && sessions.get(tok);
+  if (!s) return null;
+  if (s.exp < Date.now()) { sessions.delete(tok); return null; }
+  let user = null;
+  if (s.userId === 'admin') user = ADMIN;
+  else { const u = users.find((x) => x.id === s.userId); if (u && !u.disabled) user = { id: u.id, name: u.name, admin: false }; }
+  if (!user) { sessions.delete(tok); return null; }
+  return { token: tok, user, session: s };
+}
+function dropSessionsOf(userId) { for (const [t, s] of sessions) if (s.userId === userId) sessions.delete(t); }
+
+// ─── one engine per person ───────────────────────────────────────────────
+const workers = new Map();   // userId -> Promise<{child, port}>
+const freePort = () => new Promise((resolve, reject) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); }); s.on('error', reject); });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function startWorker(user) {
+  const dir = dirOf(user);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const port = await freePort();
+  const env = { ...process.env, PORT: String(port), HOST: '127.0.0.1', SNIPE_DATA: dir, SNIPE_PASSWORD: crypto.randomBytes(24).toString('hex'), GRABIX_GATEWAY_TOKEN: GATEWAY_TOKEN, GRABIX_PROXY: config.proxy || '' };
+  delete env.GRABIX_ADMIN_PASSWORD;
+  if (user.id === 'admin') { if (!process.env.SNIPE_SECRET) delete env.SNIPE_SECRET; }   // keep the admin's existing saved data readable
+  else env.SNIPE_SECRET = userSecret(user.id);
+  const child = fork(path.join(__dirname, 'worker.js'), [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  const tag = `[${user.name}] `;
+  const pipeLines = (stream, out) => { let buf = ''; stream.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); if (l.trim()) out(tag + l); } }); };
+  pipeLines(child.stdout, console.log); pipeLines(child.stderr, console.error);
+  const entry = { child, port, dead: false };
+  child.on('exit', (code) => { entry.dead = true; console.log(`${tag}engine stopped (${code})`); if (workers.get(user.id)?.entry === entry) workers.delete(user.id); });
+  for (let i = 0; i < 100; i++) {
+    if (entry.dead) throw new Error('engine exited while starting');
+    try { const ok = await new Promise((res) => { const r = http.get({ host: '127.0.0.1', port, path: '/healthz', timeout: 800 }, (x) => { x.resume(); res(x.statusCode === 200); }); r.on('error', () => res(false)); r.on('timeout', () => { r.destroy(); res(false); }); }); if (ok) return entry; } catch { /* retry */ }
+    await sleep(200);
+  }
+  child.kill(); throw new Error('engine did not start in time');
+}
+function ensureWorker(user) {
+  let w = workers.get(user.id);
+  if (!w) {
+    const p = startWorker(user);
+    w = { promise: p, entry: null };
+    workers.set(user.id, w);
+    p.then((e) => { w.entry = e; }).catch((err) => { console.error(`[${user.name}] could not start engine:`, err.message); if (workers.get(user.id) === w) workers.delete(user.id); });
+  }
+  return w.promise;
+}
+async function stopWorker(userId) {
+  const w = workers.get(userId); if (!w) return;
+  workers.delete(userId);
+  try { const e = await w.promise; if (!e.dead) await new Promise((res) => { e.child.once('exit', res); e.child.kill('SIGTERM'); setTimeout(res, 4000).unref(); }); } catch { /* never started */ }
+}
+const stopAllWorkers = () => Promise.all([...workers.keys()].map(stopWorker));
+
+// ─── forward a request to the person's own engine ────────────────────────
+function pill(user) {
+  return `<div style="position:fixed;right:12px;bottom:12px;z-index:50;background:#fff;border:1px solid #c9d4dc;border-radius:999px;padding:7px 14px;font:600 13px 'Bricolage Grotesque','Segoe UI',system-ui,sans-serif;color:#14202b;box-shadow:0 8px 20px -12px rgba(20,32,43,.5)">${esc(user.name)}${user.admin ? ' · <a href="/admin" style="color:#0b7a53;text-decoration:none">Admin</a>' : ''} · <a href="/logout" style="color:#44566a;text-decoration:none">Sign out</a></div>`;
+}
+async function forward(req, res, user) {
+  let entry;
+  try { entry = await ensureWorker(user); } catch (err) {
+    return send(res, 503, `<meta http-equiv="refresh" content="3"><body style="font:16px system-ui;padding:40px">Starting your workspace… this page will retry. <br><small>${esc(err.message)}</small></body>`);
+  }
+  const wantsHtml = req.method === 'GET' && (req.url === '/' || req.url === '/index.html' || req.url.startsWith('/?'));
+  const headers = { ...req.headers, host: `127.0.0.1:${entry.port}`, 'x-grabix-gateway': GATEWAY_TOKEN };
+  delete headers.cookie;
+  if (wantsHtml) headers['accept-encoding'] = 'identity';
+  const up = http.request({ host: '127.0.0.1', port: entry.port, path: req.url, method: req.method, headers }, (r) => {
+    const type = String(r.headers['content-type'] || '');
+    if (wantsHtml && type.includes('text/html')) {
+      const chunks = []; r.on('data', (c) => chunks.push(c));
+      r.on('end', () => {
+        const html = Buffer.concat(chunks).toString('utf8').replace('</body>', pill(user) + '</body>');
+        const h = { ...r.headers, 'content-length': Buffer.byteLength(html) }; delete h['content-encoding']; delete h['transfer-encoding'];
+        res.writeHead(r.statusCode, h); res.end(html);
+      });
+      return;
+    }
+    res.writeHead(r.statusCode, r.headers);
+    r.pipe(res);
+    res.on('close', () => r.destroy());
+  });
+  up.on('error', () => { if (!res.headersSent) send(res, 502, 'Your workspace is restarting. Refresh in a few seconds.', 'text/plain; charset=utf-8'); else res.end(); });
+  res.on('close', () => up.destroy());
+  req.pipe(up);
+}
+
+// ─── pages ───────────────────────────────────────────────────────────────
+const BASE_CSS = `*{box-sizing:border-box}body{margin:0;background:#e6ecf0;color:#14202b;font:16px/1.45 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif}
+h1{margin:0;font-size:34px;letter-spacing:-1px;font-weight:800}h2{margin:0 0 4px;font-size:20px}p.sub{margin:4px 0 0;color:#44566a;font-size:15px}
+input,button,select{font:inherit}input[type=text],input[type=password]{width:100%;padding:11px 13px;border:1.5px solid #c9d4dc;border-radius:10px;background:#fff;color:inherit}
+input:focus,button:focus-visible,a:focus-visible{outline:3px solid #f5c518;outline-offset:2px}
+button{padding:10px 16px;border-radius:10px;border:1.5px solid #c9d4dc;background:#fff;color:#14202b;font-weight:600;cursor:pointer}button:hover{border-color:#9fb0bd}
+button.dark{background:#14202b;border-color:#14202b;color:#fff}button.dark:hover{background:#22364a}button.red{color:#c0392b;border-color:#e3b3ad}
+.err{color:#8e2a1f;background:#fbe4e1;border-radius:10px;padding:10px 12px;margin:0 0 14px;font-size:14px}.ok{color:#09663f;background:#dcf2e8;border-radius:10px;padding:10px 12px;margin:0 0 14px;font-size:14px}`;
+const LOGIN_HTML = (err) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Grabix · Sign in</title><style>${BASE_CSS}
+body{min-height:100vh;display:grid;place-items:center}form{background:#fff;border:1px solid #c9d4dc;border-radius:18px;padding:32px;width:min(360px,calc(100% - 32px));box-shadow:0 24px 48px -30px rgba(20,32,43,.55)}
+label{display:block;font-weight:600;font-size:14px;margin:20px 0 6px}form button{width:100%;margin-top:14px;padding:13px}</style></head>
+<body><form method="POST" action="/login"><h1>Grabix</h1><p class="sub">Sign in with your password</p>${err ? `<p class="err" style="margin-top:16px">${esc(err)}</p>` : ''}<label for="pw">Password</label><input id="pw" type="password" name="password" autofocus autocomplete="current-password"><button class="dark">Sign in</button></form></body></html>`;
+
+function adminPage(me, flash) {
+  const rows = users.map((u) => {
+    const running = workers.get(u.id)?.entry && !workers.get(u.id).entry.dead;
+    return `<tr><td><strong>${esc(u.name)}</strong>${u.disabled ? ' <span class="tag off">switched off</span>' : ''}</td><td>${running ? '<span class="tag on">engine running</span>' : '<span class="tag">idle</span>'}</td><td>${u.lastLogin ? esc(new Date(u.lastLogin).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })) : 'never'}</td>
+<td class="acts"><form method="POST" action="/admin/users/${u.id}/reset"><button title="Make a new password">New password</button></form>
+<form method="POST" action="/admin/users/${u.id}/toggle"><button>${u.disabled ? 'Switch on' : 'Switch off'}</button></form>
+<form method="POST" action="/admin/users/${u.id}/delete" class="del"><input type="text" name="confirm" placeholder="type name to delete" size="16" autocomplete="off"><button class="red">Delete</button></form></td></tr>`;
+  }).join('') || '<tr><td colspan="4" class="muted">No team members yet. Add the first one below.</td></tr>';
+  const blocked = [...attempts].filter(([, a]) => a.blockedUntil > Date.now()).map(([ip, a]) => `<tr><td>${esc(ip)}</td><td>${Math.ceil((a.blockedUntil - Date.now()) / 60000)} min left</td><td><form method="POST" action="/admin/unblock"><input type="hidden" name="ip" value="${esc(ip)}"><button>Unblock</button></form></td></tr>`).join('');
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Grabix · Admin</title><style>${BASE_CSS}
+.wrap{max-width:900px;margin:0 auto;padding:24px 16px 80px}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:22px;gap:12px;flex-wrap:wrap}
+.card{background:#fff;border:1px solid #c9d4dc;border-radius:16px;padding:22px;margin-bottom:18px;box-shadow:0 18px 36px -30px rgba(20,32,43,.5)}
+table{width:100%;border-collapse:collapse;margin-top:12px}td,th{text-align:left;padding:10px 8px;border-bottom:1px dashed #c9d4dc;vertical-align:middle}th{font-size:13px;color:#44566a}
+.acts{display:flex;gap:8px;flex-wrap:wrap}.acts form{margin:0;display:flex;gap:6px}.muted{color:#44566a}.tag{font-size:12px;font-weight:700;border-radius:99px;padding:3px 9px;background:#eef2f5;color:#44566a}.tag.on{background:#dcf2e8;color:#09663f}.tag.off{background:#fbe4e1;color:#8e2a1f}
+.pw{font:700 22px ui-monospace,Consolas,monospace;background:#fff8d6;border:1.5px dashed #d98a00;border-radius:10px;padding:10px 14px;display:inline-block;margin:6px 0;user-select:all}
+.row{display:flex;gap:10px;margin-top:12px}.row input{flex:1}a.back{color:#0b7a53;font-weight:600;text-decoration:none}</style></head><body><div class="wrap">
+<header><div><h1>Admin</h1><p class="sub">Signed in as ${esc(me.name)}</p></div><div><a class="back" href="/">Open my workspace</a> · <a class="back" style="color:#44566a" href="/logout">Sign out</a></div></header>
+${flash ? `<div class="${flash.kind === 'err' ? 'err' : 'ok'}">${flash.html}</div>` : ''}
+<section class="card"><h2>Team</h2><p class="sub">Everyone signs in with just a password. Each person has their own accounts, products, cards and runs. Nothing is shared.</p>
+<table><tr><th>Name</th><th>Status</th><th>Last sign-in</th><th></th></tr>${rows}</table>
+<form method="POST" action="/admin/users/add" class="row"><input type="text" name="name" placeholder="New person's name (e.g. Rahul)" maxlength="40" required><button class="dark">Add person</button></form></section>
+<section class="card"><h2>Proxy for everyone</h2><p class="sub">${config.proxy ? `All Flipkart requests currently go through <strong>${esc(maskProxy(config.proxy))}</strong>.` : 'No proxy is set. Requests leave directly from this server.'} Format: <code>http://user:password@host:port</code></p>
+<form method="POST" action="/admin/proxy"><div class="row"><input type="text" name="proxy" placeholder="http://user:password@host:port" value="" autocomplete="off"><button name="do" value="test">Test</button><button class="dark" name="do" value="save">Save and apply</button>${config.proxy ? '<button class="red" name="do" value="clear">Remove proxy</button>' : ''}</div>
+<p class="sub">"Test" shows the IP address Flipkart will see. Saving restarts everyone's engine, which stops any run in progress. Leave the box empty with "Test" to test the saved proxy.</p></form></section>
+${blocked ? `<section class="card"><h2>Blocked IP addresses</h2><p class="sub">Blocked after ${MAX_FAILS} wrong passwords.</p><table>${blocked}</table></section>` : ''}
+</div></body></html>`;
+}
+
+// ─── server ──────────────────────────────────────────────────────────────
+const sameOrigin = (req) => {
+  const site = req.headers['sec-fetch-site'];
+  if (site) return site === 'same-origin' || site === 'none';
+  const o = req.headers.origin; if (!o) return true;
+  try { return new URL(o).host === req.headers.host; } catch { return false; }
+};
+function setFlash(s, kind, html) { s.session.flash = { kind, html }; }
+const takeFlash = (s) => { const f = s.session.flash; delete s.session.flash; return f; };
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   try {
-    if (p === '/login' && req.method === 'POST') {
+    if (p === '/healthz') return send(res, 200, 'ok', 'text/plain');
+
+    if (p === '/login') {
       const ip = clientIp(req);
-      const recent = (loginAttempts.get(ip) || []).filter((t) => Date.now() - t < 60_000);
-      if (recent.length >= 5) return send(res, 429, LOGIN_HTML('Too many attempts. Wait a minute.'), 'text/html; charset=utf-8');
-      const params = new URLSearchParams(await readBody(req, 4096));
-      if (safeEqual(params.get('password') || '', PASSWORD.value)) {
-        const token = crypto.randomBytes(32).toString('base64url');
-        sessions.set(token, Date.now() + SESSION_TTL);
-        const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
-        return send(res, 302, '', 'text/plain', { Location: '/', 'Set-Cookie': `snipe_sess=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}${secure}` });
+      if (req.method === 'POST') {
+        if (!sameOrigin(req)) return send(res, 403, LOGIN_HTML('Request blocked.'));
+        const mins = blockedMinutes(ip);
+        if (mins) return send(res, 429, LOGIN_HTML(`Too many wrong passwords. Try again in ${mins} minute${mins === 1 ? '' : 's'}.`));
+        const pw = new URLSearchParams(await readBody(req, 4096)).get('password') || '';
+        const found = pw ? checkPassword(pw) : null;
+        if (found?.user) {
+          attempts.delete(ip);
+          const token = crypto.randomBytes(32).toString('base64url');
+          sessions.set(token, { userId: found.user.id, exp: Date.now() + SESSION_TTL });
+          if (found.user.id !== 'admin') { const u = users.find((x) => x.id === found.user.id); u.lastLogin = Date.now(); saveUsers(); }
+          console.log(`[login] ${found.user.name} from ${ip}`);
+          return redirect(res, '/', { 'Set-Cookie': `grabix_sess=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}${isHttps(req) ? '; Secure' : ''}` });
+        }
+        if (found?.disabled) return send(res, 403, LOGIN_HTML('This account is switched off. Ask the admin.'));
+        const a = recordFail(ip);
+        console.warn(`[login] wrong password from ${ip}${a.blockedUntil > Date.now() ? ` — blocked for ${Math.round(BLOCK_MS / 60000)} min` : ''}`);
+        if (a.blockedUntil > Date.now()) return send(res, 429, LOGIN_HTML(`Too many wrong passwords. This device is blocked for ${Math.round(BLOCK_MS / 60000)} minutes.`));
+        return send(res, 401, LOGIN_HTML(`Wrong password. ${MAX_FAILS - a.fails} ${MAX_FAILS - a.fails === 1 ? 'try' : 'tries'} left.`));
       }
-      recent.push(Date.now()); loginAttempts.set(ip, recent);
-      return send(res, 401, LOGIN_HTML('Wrong password.'), 'text/html; charset=utf-8');
+      if (sessionOf(req)) return redirect(res, '/');
+      const mins = blockedMinutes(ip);
+      return send(res, mins ? 429 : 200, LOGIN_HTML(mins ? `This device is blocked for ${mins} more minute${mins === 1 ? '' : 's'}.` : ''));
     }
-    if (p === '/logout') {
-      const tok = parseCookies(req).snipe_sess; if (tok) sessions.delete(tok);
-      return send(res, 302, '', 'text/plain', { Location: '/login', 'Set-Cookie': 'snipe_sess=; Max-Age=0; Path=/' });
-    }
-    if (p === '/login') return send(res, 200, LOGIN_HTML(''), 'text/html; charset=utf-8');
-    if (p === '/healthz') return send(res, 200, 'ok');
+    if (p === '/logout') { const s = sessionOf(req); if (s) sessions.delete(s.token); return redirect(res, '/login', { 'Set-Cookie': 'grabix_sess=; Max-Age=0; Path=/' }); }
 
-    if (!isAuthed(req)) {
-      if (p.startsWith('/api/')) return send(res, 401, JSON.stringify({ ok: false, error: 'Not signed in' }), 'application/json');
-      return send(res, 302, '', 'text/plain', { Location: '/login' });
+    const me = sessionOf(req);
+    if (!me) {
+      if (p.startsWith('/api/') || p.startsWith('/pay/')) return send(res, 401, JSON.stringify({ ok: false, error: 'Not signed in' }), 'application/json');
+      return redirect(res, '/login');
     }
 
-    if (p === '/' || p === '/index.html') return send(res, 200, renderIndex(), 'text/html; charset=utf-8');
-    if (/^\/fonts\/[A-Za-z0-9._-]+\.(woff2|txt)$/.test(p)) {
-      const file = path.join(ROOT, 'fonts', path.basename(p));
-      if (!fs.existsSync(file)) return send(res, 404, 'Not found');
-      return send(res, 200, fs.readFileSync(file), p.endsWith('.woff2') ? 'font/woff2' : 'text/plain; charset=utf-8', { 'Cache-Control': 'public, max-age=604800' });
+    // ── admin panel ──
+    if (p === '/admin' || p.startsWith('/admin/')) {
+      if (!me.user.admin) return send(res, 403, '<body style="font:16px system-ui;padding:40px">Only the admin can open this page. <a href="/">Go back</a></body>');
+      if (req.method === 'GET' && p === '/admin') return send(res, 200, adminPage(me.user, takeFlash(me)));
+      if (req.method !== 'POST') return send(res, 404, 'Not found', 'text/plain');
+      if (!sameOrigin(req)) return send(res, 403, 'Blocked', 'text/plain');
+      const form = new URLSearchParams(await readBody(req));
+      const back = () => redirect(res, '/admin');
+      let m;
+      if (p === '/admin/users/add') {
+        const name = (form.get('name') || '').trim().slice(0, 40);
+        if (!name) { setFlash(me, 'err', 'Type a name first.'); return back(); }
+        if (users.some((u) => u.name.toLowerCase() === name.toLowerCase())) { setFlash(me, 'err', `There is already someone called ${esc(name)}.`); return back(); }
+        let pw; do { pw = newPassword(); } while (safeEqual(pw, ADMIN_PASSWORD.value) || users.some((u) => crypto.timingSafeEqual(Buffer.from(hashPw(pw, u.salt), 'hex'), Buffer.from(u.hash, 'hex'))));
+        const salt = crypto.randomBytes(16).toString('hex');
+        users.push({ id: 'u' + crypto.randomBytes(5).toString('hex'), name, salt, hash: hashPw(pw, salt), disabled: false, createdAt: Date.now(), lastLogin: null });
+        saveUsers();
+        setFlash(me, 'ok', `Added <strong>${esc(name)}</strong>. Their password (shown only once, copy it now):<br><span class="pw">${esc(pw)}</span>`);
+        return back();
+      }
+      if ((m = p.match(/^\/admin\/users\/(u[0-9a-f]+)\/(reset|toggle|delete)$/))) {
+        const u = users.find((x) => x.id === m[1]);
+        if (!u) { setFlash(me, 'err', 'That person no longer exists.'); return back(); }
+        if (m[2] === 'reset') {
+          let pw; do { pw = newPassword(); } while (safeEqual(pw, ADMIN_PASSWORD.value) || users.some((x) => crypto.timingSafeEqual(Buffer.from(hashPw(pw, x.salt), 'hex'), Buffer.from(x.hash, 'hex'))));
+          u.salt = crypto.randomBytes(16).toString('hex'); u.hash = hashPw(pw, u.salt); saveUsers(); dropSessionsOf(u.id);
+          setFlash(me, 'ok', `New password for <strong>${esc(u.name)}</strong> (shown only once, copy it now):<br><span class="pw">${esc(pw)}</span>`);
+        } else if (m[2] === 'toggle') {
+          u.disabled = !u.disabled; saveUsers();
+          if (u.disabled) { dropSessionsOf(u.id); await stopWorker(u.id); }
+          setFlash(me, 'ok', `${esc(u.name)} is now ${u.disabled ? 'switched off and signed out' : 'switched on'}.`);
+        } else {
+          if ((form.get('confirm') || '').trim().toLowerCase() !== u.name.toLowerCase()) { setFlash(me, 'err', `To delete ${esc(u.name)}, type their name in the box next to Delete. This erases their accounts, cards and data.`); return back(); }
+          dropSessionsOf(u.id); await stopWorker(u.id);
+          fs.rmSync(dirOf(u), { recursive: true, force: true });
+          users = users.filter((x) => x.id !== u.id); saveUsers();
+          setFlash(me, 'ok', `Deleted ${esc(u.name)} and all their data.`);
+        }
+        return back();
+      }
+      if (p === '/admin/unblock') { attempts.delete((form.get('ip') || '').trim()); setFlash(me, 'ok', 'Unblocked.'); return back(); }
+      if (p === '/admin/proxy') {
+        const action = form.get('do');
+        const typed = (form.get('proxy') || '').trim();
+        if (action === 'clear') { config.proxy = ''; saveConfig(); await stopAllWorkers(); setFlash(me, 'ok', 'Proxy removed. Everyone\'s engine restarted and now connects directly.'); return back(); }
+        const parsed = parseProxy(typed || (action === 'test' ? config.proxy : ''));
+        if (!parsed.ok) { setFlash(me, 'err', esc(parsed.error)); return back(); }
+        if (action === 'test') {
+          const r = await testProxy(parsed.url);
+          if (!r.ok) setFlash(me, 'err', esc(r.error));
+          else setFlash(me, 'ok', `Proxy works. Flipkart will see the IP <strong>${esc(r.ip)}</strong> (${r.ms} ms). Flipkart answered: ${r.flipkart ? `HTTP ${r.flipkart}` : `no answer (${esc(r.flipkartError)})`}.`);
+          return back();
+        }
+        if (!parsed.url) { setFlash(me, 'err', 'Type a proxy address, or press "Remove proxy".'); return back(); }
+        config.proxy = parsed.url; saveConfig(); await stopAllWorkers();
+        setFlash(me, 'ok', `Proxy saved: ${esc(maskProxy(parsed.url))}. Everyone's engine was restarted and now uses it.`);
+        return back();
+      }
+      return send(res, 404, 'Not found', 'text/plain');
     }
-    if (STATIC[p]) {
-      const [file, type] = STATIC[p];
-      return send(res, 200, fs.readFileSync(path.join(ROOT, file)), type);
-    }
-    if (p === '/api/stream') {
-      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', ...{ 'X-Content-Type-Options': 'nosniff' } });
-      res.write('retry: 2000\n\n');
-      sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
-      res.write(`event: lanes\ndata: ${JSON.stringify([...laneStates.values()])}\n\n`);
-      if (pollRttBuffer.length) res.write(`event: metrics\ndata: ${JSON.stringify({ pollRtt: pollRttBuffer })}\n\n`);
-      return;
-    }
-    if (p === '/api/invoke' && req.method === 'POST') {
-      const { channel, args } = JSON.parse((await readBody(req)) || '{}');
-      const fn = handlers[channel];
-      if (!fn) return send(res, 404, JSON.stringify({ ok: false, error: `Unknown channel ${channel}` }), 'application/json');
-      const result = await fn(...(Array.isArray(args) ? args : []));
-      return send(res, 200, JSON.stringify({ result: result === undefined ? null : result }), 'application/json');
-    }
-    if (p.startsWith('/pay/')) {
-      const entry = pendingPays.get(p.slice(5));
-      if (!entry) return send(res, 404, 'This payment link expired.');
-      const r = renderPayRedirect(entry.action);
-      if (r.redirect) return send(res, 302, '', 'text/plain', { Location: r.redirect });
-      return send(res, 200, r.html, 'text/html; charset=utf-8', { 'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; form-action *" });
-    }
-    return send(res, 404, 'Not found');
+
+    // ── everything else belongs to the signed-in person's own engine ──
+    return forward(req, res, me.user);
   } catch (err) {
-    console.error('[http]', p, err.message);
-    if (!res.headersSent) send(res, 500, JSON.stringify({ ok: false, error: err.message }), 'application/json');
+    console.error('[gateway]', p, err.message);
+    if (!res.headersSent) send(res, 500, 'Something went wrong.', 'text/plain; charset=utf-8');
   }
 });
 
-hydrateState();
-loadEngine().then(() => {
-  server.listen(PORT, HOST, () => {
-    console.log(`Grabix listening on http://${HOST}:${PORT}`);
-    console.log(`Data folder: ${DATA_DIR}`);
-    if (PASSWORD.generated) console.log(`\n  First run — your login password: ${PASSWORD.value}\n  (saved in ${PASSWORD.file}; set SNIPE_PASSWORD to change it)\n`);
-    else console.log(PASSWORD.file ? `Login password is in ${PASSWORD.file}` : 'Login password: from SNIPE_PASSWORD');
-    if (!keyFromEnv) console.log('Note: SNIPE_SECRET not set — saved cards are kept in memory only.');
-  });
-}).catch((err) => { console.error('Engine failed to load:', err); process.exit(1); });
+server.listen(PORT, HOST, () => {
+  console.log(`Grabix listening on http://${HOST}:${PORT}`);
+  console.log(`Data folder: ${DATA_DIR}  ·  team members: ${users.length}  ·  proxy: ${config.proxy ? maskProxy(config.proxy) : 'none'}`);
+  if (ADMIN_PASSWORD.generated) console.log(`\n  First run: admin password is ${ADMIN_PASSWORD.value}\n  (saved in ${ADMIN_PASSWORD.from}; set GRABIX_ADMIN_PASSWORD to choose your own)\n`);
+  else console.log(`Admin password comes from ${ADMIN_PASSWORD.from}`);
+  if (!process.env.SNIPE_SECRET) console.log('Note: SNIPE_SECRET is not set. Team members\' cards are saved (a key is made for you), but the admin\'s own saved cards are kept in memory only.');
+});
 
-for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { flushStateNow(); process.exit(0); });
+let closing = false;
+async function shutdown() { if (closing) return; closing = true; await Promise.race([stopAllWorkers(), sleep(5000)]); process.exit(0); }
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, shutdown);
