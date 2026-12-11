@@ -80,6 +80,7 @@ label.check{display:flex;align-items:center;gap:10px;font-weight:500;font-size:1
 input,select,textarea{display:block;width:100%;margin-top:6px;padding:11px 12px;font:500 16px var(--sans);color:var(--ink);background:var(--paper);border:1.5px solid var(--line);border-radius:9px;outline:none;transition:border-color .15s,box-shadow .15s}
 input::placeholder,textarea::placeholder{color:#8696a5;font-weight:400}
 input:focus,select:focus,textarea:focus{border-color:var(--ink);box-shadow:0 0 0 3px rgba(245,197,24,.45)}
+input[type=checkbox][hidden]{display:none}
 input[type=checkbox]{display:inline-block;width:20px;height:20px;margin:0;accent-color:var(--go)}
 input[data-valid="ok"]{border-color:var(--go)}
 input[data-valid="err"]{border-color:var(--err)}
@@ -193,3 +194,18 @@ details.inline summary{cursor:pointer;font:600 14px var(--sans);color:var(--ink-
   .log-filters{margin-left:0}
 }
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* polish */
+body{background:radial-gradient(1200px 380px at 50% -120px,#f4f8fb,transparent),var(--counter)}
+.sheet{animation:none}
+.tab.step{transition:border-color .15s,box-shadow .15s,transform .15s}
+.tab.step:not(.active):hover{transform:translateY(-1px);box-shadow:0 8px 16px -12px rgba(20,32,43,.5)}
+button:focus-visible,.tab:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--tag);outline-offset:2px}
+button:not(.go):not(.tab):not(.remove):hover{border-color:#9fb0bd}
+.primary:hover{border-color:transparent!important}
+.target{transition:border-color .15s,background .15s}
+.target:hover{border-color:#9fb0bd;background:#e9f0f5}
+#log{scrollbar-width:thin;scrollbar-color:#b8c5cf transparent}
+#log>*{padding-top:10px;padding-bottom:10px}
+#log>*:hover{background:rgba(245,197,24,.12)}
+#log>*:first-child{background:rgba(245,197,24,.10)}

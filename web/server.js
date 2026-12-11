@@ -332,6 +332,24 @@ function parseCookieHeader(raw) {
 // ─── engine bridge (replaces chrome.* APIs the engine expects) ────────────
 const checkoutContexts = new Map();
 let runCheckout; let engineReady; let DC_POOL;
+function netReason(err, url) {
+  const c = err?.cause || err;
+  const code = c?.code || err?.name || '';
+  let host = ''; try { host = new URL(url).host; } catch {}
+  const hint = {
+    ENOTFOUND: 'DNS could not find the server',
+    EAI_AGAIN: 'DNS lookup failed on this server',
+    ECONNRESET: 'Flipkart closed the connection (this server IP may be blocked)',
+    ECONNREFUSED: 'connection refused',
+    ETIMEDOUT: 'connection timed out (this server IP may be blocked)',
+    UND_ERR_CONNECT_TIMEOUT: 'connection timed out (this server IP may be blocked)',
+    UND_ERR_SOCKET: 'connection dropped (this server IP may be blocked)',
+    TimeoutError: 'Flipkart took too long to answer',
+    AbortError: 'Flipkart took too long to answer',
+    CERT_HAS_EXPIRED: 'bad certificate', UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'bad certificate',
+  }[code];
+  return `${hint || c?.message || err?.message || 'network error'}${code ? ` [${code}]` : ''}${host ? ` at ${host}` : ''}`;
+}
 function installBridge() {
   global.chrome = {
     cookies: { getAll: async () => pollCookies() },
@@ -350,11 +368,16 @@ function installBridge() {
         if (message.type === 'FK_FETCH') {
           const ctx = checkoutContexts.get(message.ctxId);
           const cookies = ctx?.cookies?.length ? ctx.cookies : pollCookies();
-          const response = await fetch(message.url, {
-            method: message.method || 'GET',
-            headers: { ...(message.headers || {}), Cookie: cookieHeader(cookies) },
-            body: message.body, redirect: 'follow', signal: AbortSignal.timeout(FETCH_TIMEOUT.checkout),
-          });
+          let response;
+          try {
+            response = await fetch(message.url, {
+              method: message.method || 'GET',
+              headers: { ...(message.headers || {}), Cookie: cookieHeader(cookies) },
+              body: message.body, redirect: 'follow', signal: AbortSignal.timeout(FETCH_TIMEOUT.checkout),
+            });
+          } catch (err) {
+            return { ok: false, error: netReason(err, message.url) };
+          }
           if (ctx) mergeSetCookies(ctx, responseSetCookies(response), message.url);
           return { ok: true, status: response.status, statusText: response.statusText, finalUrl: response.url, bodyText: await response.text() };
         }
@@ -550,7 +573,7 @@ async function runTrackingLoop(targets, config, runId) {
       } else if (++emptyPolls % 10 === 0) {
         emit({ kind: 'info', text: `Still watching ${targets.length} product${targets.length === 1 ? '' : 's'}. Not in stock yet.` });
       }
-    } catch (error) { emit({ kind: 'warn', text: `Could not reach Flipkart: ${error.message}` }); }
+    } catch (error) { emit({ kind: 'warn', text: `Could not reach Flipkart: ${netReason(error, 'https://www.flipkart.com')}` }); }
     const interval = Number(readState().settings?.pollInterval || config.pollInterval || 3);
     await delay(Math.max(1000, interval * 1000));
   }
@@ -665,7 +688,7 @@ const handlers = {
     trackingActive = false; trackingRunId += 1;
     paymentReadyProducts.clear(); checkoutInFlight.clear(); checkoutCooldown.clear(); pendingPays.clear();
     laneStates.clear(); broadcastLanes();
-    emit({ kind: 'warn', text: 'Stopped. All buying jobs cleared.' });
+    emit({ kind: 'info', text: 'Stopped. All buying jobs cleared.' });
     return true;
   },
   'lanes:stop': (jobId) => {

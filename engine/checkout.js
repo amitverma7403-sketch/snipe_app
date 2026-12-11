@@ -588,6 +588,20 @@ async function payCard(ctx, token, card) {
       };
     }
 
+    // Flipkart refused the direct card call and sent us back to its payment options
+    // (card not allowed for this order, offer/BIN rule, session needs the page, etc.).
+    // The item is already held, so hand over to the real payment page instead of failing.
+    if (rtype === 'OPTIONS_REDIRECTION') {
+      const detail = (data?.messages || []).map((m) => m?.status_code || m?.message).filter(Boolean).join(', ');
+      console.warn(`[Snipe/co:${ctx.name}] card pay redirected to options`, paymentResponseSummary(data));
+      logToPopup(`[${ctx.name}] Flipkart sent the card payment back to its payment page${detail ? ` (${detail})` : ''} — open it and finish paying`, 'warn');
+      return {
+        ok: true, headless: false,
+        openTab: { target: `https://www.flipkart.com/payments?isRevampedDesktopView=true&token=${encodeURIComponent(token)}`, method: 'GET' },
+        reason: `manual: card needs Flipkart payment page${detail ? ` (${detail})` : ''}`,
+      };
+    }
+
     // PAYMENT_INITIATE_FAILURE with primary_action → let bank show error page (per FlashBuy).
     const msg = (data?.messages && data.messages[0]?.status_code) || null;
     if (msg && pa?.target) {
