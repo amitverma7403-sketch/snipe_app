@@ -709,7 +709,7 @@ function buildAppMenu() {
     {
       role: 'help',
       submenu: [
-        { label: 'About Snipe Desktop', click: () => dialog.showMessageBox(mainWindow, { type: 'info', title: 'Snipe Desktop', message: `Snipe Desktop ${app.getVersion()}`, detail: 'Parallel Flipkart flash-checkout control surface.\n\nAll state is stored locally and sensitive fields (Telegram token, account cookies) are encrypted with the OS keychain via Electron safeStorage.' }) },
+        { label: 'About Grabix', click: () => dialog.showMessageBox(mainWindow, { type: 'info', title: 'Grabix', message: `Grabix ${app.getVersion()}`, detail: 'Parallel Flipkart flash-checkout control surface.\n\nAll state is stored locally and sensitive fields (Telegram token, account cookies) are encrypted with the OS keychain via Electron safeStorage.' }) },
         { label: 'Architecture Notes', click: () => shell.openPath(path.join(__dirname, 'README.md')) },
         { label: 'Open State Folder', click: () => shell.openPath(app.getPath('userData')) },
       ],
@@ -742,7 +742,7 @@ function createTray() {
   try {
     const img = nativeImage.createFromPath(path.join(__dirname, 'icon.png'));
     tray = new Tray(img.isEmpty() ? nativeImage.createFromPath(path.join(__dirname, 'icon.ico')) : img);
-    tray.setToolTip('Snipe Desktop');
+    tray.setToolTip('Grabix');
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'Show / Hide', click: toggleWindow },
       { type: 'separator' },
@@ -777,7 +777,7 @@ function openPaymentWindow(target, url, upiPending = null) {
   const win = new BrowserWindow({
     width: 1150,
     height: 820,
-    title: `Snipe · Payment · ${target.name}`,
+    title: `Grabix · Payment · ${target.name}`,
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, partition }
   });
   paymentWindows.set(target.id, win);
@@ -826,7 +826,7 @@ function openPaymentWindow(target, url, upiPending = null) {
 }
 
 function openTarget(target) {
-  const win = new BrowserWindow({ width: 1100, height: 780, title: `Snipe · ${target.name}`, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } });
+  const win = new BrowserWindow({ width: 1100, height: 780, title: `Grabix · ${target.name}`, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } });
   targetWindows.set(target.id, win);
   win.on('closed', () => targetWindows.delete(target.id));
   win.webContents.on('will-navigate', (event, url) => {
@@ -873,7 +873,7 @@ function checkoutConfig(config = {}) {
 function openUpiWindow(target, pending) {
   const existing = upiWindows.get(target.id);
   if (existing && !existing.isDestroyed()) { existing.focus(); return existing; }
-  const win = new BrowserWindow({ width: 430, height: 650, title: `Snipe · UPI QR · ${target.name}`, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } });
+  const win = new BrowserWindow({ width: 430, height: 650, title: `Grabix · UPI QR · ${target.name}`, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } });
   upiWindows.set(target.id, win);
   win.on('closed', () => upiWindows.delete(target.id));
   win.loadFile('upi.html');
@@ -1237,7 +1237,7 @@ ipcMain.handle('data:import-extension', async () => {
   } catch (error) { return { ok: false, error: error.message }; }
 });
 ipcMain.handle('data:export-desktop', async () => {
-  const picked = await dialog.showSaveDialog({ defaultPath: 'snipe-desktop-backup.json', filters: [{ name: 'Snipe data', extensions: ['json'] }] });
+  const picked = await dialog.showSaveDialog({ defaultPath: 'grabix-backup.json', filters: [{ name: 'Grabix data', extensions: ['json'] }] });
   if (picked.canceled || !picked.filePath) return { ok: false, canceled: true };
   try { fs.writeFileSync(picked.filePath, JSON.stringify(readState(), null, 2)); return { ok: true, path: picked.filePath }; }
   catch (error) { return { ok: false, error: error.message }; }
@@ -1376,7 +1376,7 @@ ipcMain.handle('imap:fetch-otps', async (_, identifiers) => {
     return { ok: false, error: err.message };
   }
 });
-ipcMain.handle('telegram:test', async () => telegramSend('Snipe Desktop · Telegram test alert · ' + new Date().toLocaleString()));
+ipcMain.handle('telegram:test', async () => telegramSend('Grabix · Telegram test alert · ' + new Date().toLocaleString()));
 ipcMain.handle('lanes:stop', (_, jobId) => {
   // Per-lane cancel of an in-flight checkout requires engine-level abort
   // support; not wired yet. For now, mark the lane as cancelled in the UI so

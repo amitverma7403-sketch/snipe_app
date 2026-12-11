@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Snipe Web — runs the Snipe checkout engine as a plain Node server and serves
+ * Grabix — runs the Grabix checkout engine as a plain Node server and serves
  * the same UI in a browser. No Electron, no VNC.
  *
  *   SNIPE_PASSWORD   login password (auto-generated on first run if unset)
@@ -732,7 +732,7 @@ const handlers = {
       return { ok: true, otps };
     } catch (err) { try { await client.logout(); } catch {} return { ok: false, error: err.message }; }
   },
-  'telegram:test': () => telegramSend('Snipe Web · Telegram test alert · ' + new Date().toLocaleString()),
+  'telegram:test': () => telegramSend('Grabix · Telegram test alert · ' + new Date().toLocaleString()),
 };
 
 // ─── HTTP server ───────────────────────────────────────────────────────────
@@ -770,7 +770,7 @@ function send(res, status, body, type = 'text/plain; charset=utf-8', extra = {})
   res.writeHead(status, { 'Content-Type': type, ...SEC_HEADERS, ...extra });
   res.end(body);
 }
-const LOGIN_HTML = (err) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Snipe · Sign in</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0a0a0b;color:#e5e7eb;font:14px ui-monospace,Consolas,monospace}form{background:#14141a;border:1px solid #f59e0b;padding:28px;width:300px}h1{margin:0 0 18px;font-size:14px;letter-spacing:2px;color:#f59e0b}input{width:100%;box-sizing:border-box;padding:10px;background:#0a0a0b;border:1px solid #51401d;color:#e5e7eb;margin-bottom:12px}button{width:100%;padding:10px;background:#f59e0b;border:0;color:#0a0a0b;cursor:pointer;font:inherit}p{color:#ff6b6b;margin:0 0 12px}</style></head><body><form method="POST" action="/login"><h1>SNIPE · SIGN IN</h1>${err ? `<p>${err}</p>` : ''}<input type="password" name="password" placeholder="Password" autofocus autocomplete="current-password"><button>ENTER</button></form></body></html>`;
+const LOGIN_HTML = (err) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Grabix · Sign in</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#e6ecf0;color:#14202b;font:16px/1.4 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif}form{background:#fff;border:1px solid #c9d4dc;border-radius:18px;padding:32px;width:min(360px,calc(100% - 32px));box-shadow:0 24px 48px -30px rgba(20,32,43,.55)}h1{margin:0 0 4px;font-size:34px;letter-spacing:-1px;font-weight:800}p.sub{margin:0 0 22px;color:#44566a;font-size:15px}label{display:block;font-weight:600;font-size:14px;margin-bottom:6px}input{width:100%;padding:12px 14px;border:1.5px solid #c9d4dc;border-radius:10px;font:inherit;margin-bottom:14px;background:#fff;color:inherit}input:focus{outline:3px solid #f5c518;outline-offset:1px;border-color:#0b7a53}button{width:100%;padding:13px;background:#14202b;border:0;border-radius:10px;color:#fff;cursor:pointer;font:700 16px inherit;font-family:inherit}button:hover{background:#22364a}p.err{color:#8e2a1f;background:#fbe4e1;border-radius:10px;padding:10px 12px;margin:0 0 14px;font-size:14px}</style></head><body><form method="POST" action="/login"><h1>Grabix</h1><p class="sub">Sign in to continue</p>${err ? `<p class="err">${err}</p>` : ''}<label for="pw">Password</label><input id="pw" type="password" name="password" autofocus autocomplete="current-password"><button>Sign in</button></form></body></html>`;
 
 const STATIC = {
   '/renderer.js': ['renderer.js', 'text/javascript; charset=utf-8'],
@@ -860,7 +860,7 @@ const server = http.createServer(async (req, res) => {
 hydrateState();
 loadEngine().then(() => {
   server.listen(PORT, HOST, () => {
-    console.log(`Snipe Web listening on http://${HOST}:${PORT}`);
+    console.log(`Grabix listening on http://${HOST}:${PORT}`);
     console.log(`Data folder: ${DATA_DIR}`);
     if (PASSWORD.generated) console.log(`\n  First run — your login password: ${PASSWORD.value}\n  (saved in ${PASSWORD.file}; set SNIPE_PASSWORD to change it)\n`);
     else console.log(PASSWORD.file ? `Login password is in ${PASSWORD.file}` : 'Login password: from SNIPE_PASSWORD');

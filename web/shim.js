@@ -140,9 +140,9 @@
       if (!r?.ok) return r;
       const blob = new Blob([JSON.stringify(r.state, null, 2)], { type: 'application/json' });
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob); a.download = 'snipe-backup.json'; a.click();
+      a.href = URL.createObjectURL(blob); a.download = 'grabix-backup.json'; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-      return { ok: true, path: 'your Downloads folder (snipe-backup.json)' };
+      return { ok: true, path: 'your Downloads folder (grabix-backup.json)' };
     },
     trackingStatus: () => invoke('tracking:status'),
     openSession: async () => {

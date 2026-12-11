@@ -3,7 +3,7 @@
   "version": "0.1.2",
   "private": true,
   "author": "FlashBuy",
-  "description": "Desktop control center for Snipe flash checkout workflows.",
+  "description": "Grabix: flash checkout control center.",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -19,7 +19,7 @@
   },
   "build": {
     "appId": "com.flashbuy.snipe",
-    "productName": "Snipe Desktop",
+    "productName": "Grabix",
     "files": [
       "main.js",
       "preload.js",
@@ -44,9 +44,9 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Snipe Desktop"
+      "shortcutName": "Grabix"
     },
-    "artifactName": "Snipe-Desktop-Setup-${version}.${ext}"
+    "artifactName": "Grabix-Setup-${version}.${ext}"
   },
   "dependencies": {
     "imapflow": "^2.0.7"

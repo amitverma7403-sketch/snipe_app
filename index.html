@@ -1,11 +1,11 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Snipe</title><link rel="stylesheet" href="styles.css"></head>
+<head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Grabix</title><link rel="stylesheet" href="styles.css"></head>
 <body>
 <main class="app">
 
   <header class="top">
-    <div class="brand">Snipe</div>
+    <div class="brand">Grabix</div>
     <nav class="more" aria-label="More">
       <button class="tab minor" data-tab="alerts">Phone alerts</button>
       <button class="tab minor" data-tab="orders">Orders placed</button>
@@ -86,7 +86,7 @@
       <p class="count"><span id="target-count">0 products</span></p>
       <div id="target-list" class="target-list"></div>
       <div class="two">
-        <label>Delivery pincode<input id="pincode" inputmode="numeric" maxlength="6" placeholder="110001"><small class="hint">Snipe checks if the product can be delivered here.</small></label>
+        <label>Delivery pincode<input id="pincode" inputmode="numeric" maxlength="6" placeholder="110001"><small class="hint">Grabix checks if the product can be delivered here.</small></label>
         <label>Pieces per order<input id="quantity" type="number" min="1" max="10" value="1"></label>
       </div>
       <div class="foot"><button class="secondary" data-goto="accounts">Back</button><button class="primary" data-goto="payment">Next: payment</button></div>
@@ -95,7 +95,7 @@
     <!-- Step 3 -->
     <div data-tab-panel="payment" hidden>
       <h1>How should it pay?</h1>
-      <p class="help">Pick what happens after Snipe grabs the product.</p>
+      <p class="help">Pick what happens after Grabix grabs the product.</p>
       <label>Payment method
         <select id="payment">
           <option value="off">I will pay myself (opens the payment page)</option>
@@ -131,7 +131,7 @@
       <div class="launch">
         <div class="launch-main">
           <h1>Ready to start?</h1>
-          <p class="help">Snipe checks Flipkart every few seconds. The moment a product is in stock, every account buys it.</p>
+          <p class="help">Grabix checks Flipkart every few seconds. The moment a product is in stock, every account buys it.</p>
           <button id="engage" class="go">Start buying</button>
           <p class="hint center">To stop, hold the button for 1 second.</p>
         </div>

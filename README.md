@@ -1,6 +1,6 @@
-# Snipe Desktop
+# Grabix
 
-This is a separate Electron desktop control surface for the Snipe workflow. It keeps its own local profile and opens Flipkart in Electron windows, so the browser session used by the app is independent from Chrome.
+This is a separate Electron desktop control surface for the Grabix workflow. It keeps its own local profile and opens Flipkart in Electron windows, so the browser session used by the app is independent from Chrome.
 
 ## Run
 
@@ -19,7 +19,7 @@ The lane dispatcher is isolated in `main.js`, so the current checkout engine can
 
 ## Running on a Linux VPS
 
-Snipe is an Electron (GUI) app, so a headless server needs a virtual display.
+Grabix is an Electron (GUI) app, so a headless server needs a virtual display.
 
 ```bash
 # Ubuntu/Debian system libraries Electron needs
@@ -44,7 +44,7 @@ Notes:
   Keep the VPS locked down (key-only SSH, firewall).
 - Pick a VPS region close to Flipkart (India/Mumbai) for lower poll latency. Datacenter IPs may be
   challenged or blocked by Flipkart more often than home connections.
-- State lives in `~/.config/Snipe Desktop/snipe-state.json`. Never commit it.
+- State lives in `~/.config/Grabix/snipe-state.json`. Never commit it.
 
 ## Web mode (recommended for a VPS — no VNC, no Electron)
 
