@@ -6,7 +6,7 @@
  *   SNIPE_PASSWORD   login password (auto-generated on first run if unset)
  *   SNIPE_SECRET     key used to encrypt cookies/tokens/cards on disk (optional;
  *                    without it a key file is created and cards are NOT saved)
- *   PORT / HOST      default 8787 / 127.0.0.1 (put HTTPS reverse proxy in front)
+ *   PORT / HOST      default 8792 / 127.0.0.1 (put HTTPS reverse proxy in front)
  *   SNIPE_DATA       data folder (default ~/.snipe-web)
  */
 const http = require('node:http');
@@ -16,7 +16,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 
 const ROOT = path.join(__dirname, '..');
-const PORT = Number(process.env.PORT) || 8787;
+const PORT = Number(process.env.PORT) || 8792;
 const HOST = process.env.HOST || '127.0.0.1';
 const DATA_DIR = process.env.SNIPE_DATA || path.join(os.homedir(), '.snipe-web');
 fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });

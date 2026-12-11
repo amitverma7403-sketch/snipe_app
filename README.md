@@ -57,7 +57,7 @@ npm run web                             # or: pm2 start web/server.js --name sni
 ```
 
 - First start prints a generated password (also saved in `~/.snipe-web/password.txt`). Set `SNIPE_PASSWORD` to choose your own.
-- Listens on `127.0.0.1:8787` only. Put an HTTPS reverse proxy in front (CloudPanel / nginx) or use an SSH tunnel.
+- Listens on `127.0.0.1:8792` only. Put an HTTPS reverse proxy in front (CloudPanel / nginx) or use an SSH tunnel.
 - Data lives in `~/.snipe-web/` (cookies, tokens encrypted with AES-256-GCM). Set `SNIPE_SECRET` to also allow saved cards.
 - Log in to Flipkart with **ACCOUNTS → LOGIN VIA OTP** (or PASTE COOKIES). "Open session" / "Capture current" are desktop-only.
 - UPI QR codes appear on the page. Card/netbank/manual payments show an **OPEN PAYMENT PAGE** button.
