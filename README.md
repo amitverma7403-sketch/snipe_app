@@ -57,6 +57,8 @@ npm run web                             # or: pm2 start web/server.js --name sni
 - **Admin password** comes from the environment: put `GRABIX_ADMIN_PASSWORD=...` in a `.env` file next to `package.json` (or export it). Without it, the old `password.txt` is used.
 - Sign-in is **password only**. There is no sign-up. The admin adds people at `/admin` and gets a one-time password for each.
 - Everyone gets their **own workspace** (own accounts, products, cards, settings, activity and runs). Data lives in `~/.snipe-web/users/<id>/`; the admin's own data stays in `~/.snipe-web/`.
+- **Admin powers** (`/admin`): open any person's workspace and do anything there (start, stop, edit), see a report of each person's accounts, products, orders and latest activity, stop their run, reset their password, **ban** them or delete them.
+- **Ban** stops their engine and every running job and signs them out. If they try to sign in they see "Your account has been banned. Please connect to the admin." Unban lets them back in.
 - **5 wrong passwords block that IP for 10 minutes.** The admin can unblock it from `/admin`.
 - **Proxy** (admin only, `/admin`): one proxy for everybody, `http://user:pass@host:port`. "Test" shows the IP Flipkart will see.
 - Set `SNIPE_SECRET` so saved cards and cookies survive restarts (people other than the admin get a key made automatically).
